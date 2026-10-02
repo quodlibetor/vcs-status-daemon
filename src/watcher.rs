@@ -92,18 +92,15 @@ fn merge_vcs_hints(vcs_dir: &Path, vcs_kind: VcsKind, paths: &[PathBuf]) -> Opti
         .max() // PartialOrd: HeadMayHaveChanged > IndexChanged > MetadataOnly
 }
 
-pub struct RepoWatcher {
-    _watcher: RecommendedWatcher,
-    /// Count of filesystem events skipped because all paths matched ignore rules.
-    pub ignored_events: Arc<AtomicU64>,
-}
-
 /// Result of processing an event's paths through the ignore filter.
 pub struct EventVerdict {
     /// All working-copy paths in the event are ignored — skip the event entirely.
     pub all_ignored: bool,
     /// Non-ignored working-copy paths for incremental diffs.
     pub changed_paths: Vec<PathBuf>,
+    /// An ignore file was discovered, changed or removed while processing
+    /// this event, so the set of ignored directories may differ.
+    pub rules_changed: bool,
 }
 
 /// Lazily discovers and incorporates nested `.gitignore`/`.jjignore` files as
@@ -179,10 +176,9 @@ impl IgnoreFilter {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
 
         // Phase 1: discover and incorporate any new ignore files before filtering.
-        inner.discover_ignore_files(paths, vcs_dir);
+        let rules_changed = inner.discover_ignore_files(paths, vcs_dir);
 
         // Phase 2: filter paths.
-        let canonical_root = inner.canonical_root.clone();
         let is_vcs_path =
             |p: &PathBuf| p.starts_with(vcs_dir) || extra_vcs_dir.is_some_and(|d| p.starts_with(d));
         let wc_paths: Vec<&PathBuf> = paths.iter().filter(|p| !is_vcs_path(p)).collect();
@@ -191,22 +187,11 @@ impl IgnoreFilter {
             return EventVerdict {
                 all_ignored: false,
                 changed_paths: Vec::new(),
+                rules_changed,
             };
         }
 
-        // Map to repo-relative before matching: the `ignore` crate panics on
-        // paths outside its root, and event paths may use a non-canonical
-        // prefix (macOS /var vs /private/var). Unmappable paths are treated
-        // as not ignored (conservative: they trigger a refresh).
-        let is_ignored = |inner: &IgnoreFilterInner, p: &Path| -> bool {
-            let Some(rel) = crate::jj::abs_to_repo_relative(&canonical_root, p) else {
-                return false;
-            };
-            inner
-                .matcher
-                .matched_path_or_any_parents(Path::new(&rel), p.is_dir())
-                .is_ignore()
-        };
+        let is_ignored = |inner: &IgnoreFilterInner, p: &Path| inner.is_ignored(p, p.is_dir());
 
         let all_ignored = wc_paths.iter().all(|p| is_ignored(&inner, p));
 
@@ -223,7 +208,17 @@ impl IgnoreFilter {
         EventVerdict {
             all_ignored,
             changed_paths,
+            rules_changed,
         }
+    }
+
+    /// Whether working-copy directory `dir` is ignored, probing its ancestors
+    /// for not-yet-loaded ignore files first (the same lazy discovery events
+    /// get, so the watch set and the event filter agree on every rule).
+    pub fn is_dir_ignored(&self, vcs_dir: &Path, dir: &Path) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.discover_ignore_files(&[dir.to_path_buf()], vcs_dir);
+        inner.is_ignored(dir, true)
     }
 
     /// Drop the negative discovery cache and re-validate loaded ignore files.
@@ -277,8 +272,24 @@ impl IgnoreFilter {
 }
 
 impl IgnoreFilterInner {
+    /// Match an absolute path against the loaded rules.
+    ///
+    /// Maps to repo-relative before matching: the `ignore` crate panics on
+    /// paths outside its root, and event paths may use a non-canonical
+    /// prefix (macOS /var vs /private/var). Unmappable paths are treated
+    /// as not ignored (conservative: they trigger a refresh).
+    fn is_ignored(&self, p: &Path, is_dir: bool) -> bool {
+        let Some(rel) = crate::jj::abs_to_repo_relative(&self.canonical_root, p) else {
+            return false;
+        };
+        self.matcher
+            .matched_path_or_any_parents(Path::new(&rel), is_dir)
+            .is_ignore()
+    }
+
     /// Check event paths for new ignore files and rebuild the matcher if needed.
-    fn discover_ignore_files(&mut self, paths: &[PathBuf], vcs_dir: &Path) {
+    /// Returns whether the matcher was rebuilt (the ignore rules may have changed).
+    fn discover_ignore_files(&mut self, paths: &[PathBuf], vcs_dir: &Path) -> bool {
         let mut needs_rebuild = false;
 
         for path in paths {
@@ -339,6 +350,7 @@ impl IgnoreFilterInner {
                 self.global_ignore.as_deref(),
             );
         }
+        needs_rebuild
     }
 
     fn is_ignore_filename(&self, path: &Path) -> bool {
@@ -380,6 +392,236 @@ fn global_gitignore_path_uncached() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config/git/ignore"))
 }
 
+/// Whether the platform's recommended notify backend watches a tree natively
+/// (FSEvents, ReadDirectoryChangesW). Elsewhere (inotify, kqueue) notify
+/// emulates `RecursiveMode::Recursive` with one OS watch per directory —
+/// `node_modules/`, `target/` and every other ignored tree included, which
+/// exhausts the per-user inotify watch budget. There we manage per-directory
+/// watches ourselves and skip directories nothing would act on.
+const NATIVE_RECURSIVE: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+
+pub struct RepoWatcher {
+    _backend: WatchBackend,
+    /// Count of filesystem events skipped because all paths matched ignore rules.
+    pub ignored_events: Arc<AtomicU64>,
+}
+
+/// Held only for its `Drop`: dropping either variant stops the watching.
+#[expect(dead_code, reason = "fields are held for their Drop, never read")]
+enum WatchBackend {
+    Native(RecommendedWatcher),
+    PerDir(DirWatchHandle),
+}
+
+impl RepoWatcher {
+    /// Block until the directory-watch manager has applied all work queued
+    /// before this call. Test hook: lets a test know a directory created
+    /// mid-run is watched before it writes inside it.
+    #[cfg(test)]
+    fn settle(&self) {
+        if let WatchBackend::PerDir(h) = &self._backend {
+            let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+            if h.work.send(DirWork::Barrier(ack_tx)).is_ok() {
+                let _ = ack_rx.recv();
+            }
+        }
+    }
+}
+
+/// Owner-side handle to the directory-watch manager thread. The manager owns
+/// the notify watcher, whose callback holds a work sender, so the channel can
+/// never close by itself — dropping the handle sends an explicit shutdown.
+struct DirWatchHandle {
+    work: std::sync::mpsc::Sender<DirWork>,
+}
+
+impl Drop for DirWatchHandle {
+    fn drop(&mut self) {
+        let _ = self.work.send(DirWork::Shutdown);
+    }
+}
+
+/// Work for the directory-watch manager thread.
+enum DirWork {
+    /// A path was created, removed or renamed: watch its subtree if it is now
+    /// a wanted directory, forget its subtree otherwise.
+    Sync(PathBuf),
+    /// Ignore rules changed or events were lost: recompute the whole set.
+    Rewalk,
+    /// Reply once all earlier work is applied (see `RepoWatcher::settle`).
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests settle"))]
+    Barrier(std::sync::mpsc::Sender<()>),
+    Shutdown,
+}
+
+/// Decides which directories of a repo deserve an OS watch: the one rule
+/// both the initial walk and every later adjustment go through.
+struct WatchScope {
+    canonical_root: PathBuf,
+    vcs_kind: VcsKind,
+    vcs_dir: PathBuf,
+    colocated_git_dir: Option<PathBuf>,
+    filter: IgnoreFilter,
+}
+
+impl WatchScope {
+    /// Whether events from inside `dir` could ever reach the daemon.
+    fn wants(&self, dir: &Path) -> bool {
+        if dir == self.canonical_root {
+            return true;
+        }
+        // Colocated jj: `.git/` events are VCS-internal but never yield a hint
+        // (`merge_vcs_hints` only classifies `.jj/`), so the callback drops them.
+        if self
+            .colocated_git_dir
+            .as_ref()
+            .is_some_and(|gd| dir.starts_with(gd))
+        {
+            return false;
+        }
+        if dir.starts_with(&self.vcs_dir) {
+            return match self.vcs_kind {
+                // Every `.jj/` path is HeadMayHaveChanged.
+                VcsKind::Jj => true,
+                // A skipped classification covers the whole subtree (it keys on
+                // the first one or two components), e.g. `objects/`, `logs/`,
+                // `refs/remotes/`. The `.git` dir itself classifies as skip
+                // but holds `HEAD`/`index`, so it is always wanted.
+                VcsKind::Git => {
+                    dir == self.vcs_dir || classify_git_internal_path(&self.vcs_dir, dir).is_some()
+                }
+            };
+        }
+        !self.filter.is_dir_ignored(&self.vcs_dir, dir)
+    }
+}
+
+/// Per-directory watch set, owned by the manager thread.
+struct DirWatchSet {
+    watcher: RecommendedWatcher,
+    /// Directories with a live watch. Ordered so a subtree is a contiguous range.
+    watched: std::collections::BTreeSet<PathBuf>,
+    scope: WatchScope,
+}
+
+impl DirWatchSet {
+    /// Watch every wanted directory under `start` (inclusive) not yet watched,
+    /// recording every wanted directory seen in `seen`.
+    fn watch_tree(&mut self, start: PathBuf, seen: &mut HashSet<PathBuf>) {
+        let mut failures = 0usize;
+        let mut first_error = None;
+        let mut stack = vec![start];
+        while let Some(dir) = stack.pop() {
+            if !self.watched.contains(&dir) {
+                match self.watcher.watch(&dir, RecursiveMode::NonRecursive) {
+                    Ok(()) => {
+                        self.watched.insert(dir.clone());
+                    }
+                    Err(e) => {
+                        // Usually a directory removed mid-walk; its removal
+                        // event re-syncs it. Or the inotify watch limit.
+                        failures += 1;
+                        first_error.get_or_insert(e);
+                        continue;
+                    }
+                }
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            // Symlinked directories are not followed: they may point outside
+            // the repo or form cycles, and the VCS does not descend them either.
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    let child = entry.path();
+                    if self.scope.wants(&child) {
+                        stack.push(child);
+                    }
+                }
+            }
+            seen.insert(dir);
+        }
+        if let Some(e) = first_error {
+            tracing::warn!(
+                repo = %self.scope.canonical_root.display(),
+                failures,
+                error = %e,
+                "failed to watch some directories"
+            );
+        }
+    }
+
+    /// Drop the watches on `path` and every directory below it.
+    fn forget_tree(&mut self, path: &Path) {
+        let doomed: Vec<PathBuf> = self
+            .watched
+            .range(path.to_path_buf()..)
+            .take_while(|p| p.starts_with(path))
+            .cloned()
+            .collect();
+        for p in doomed {
+            self.watched.remove(&p);
+            // notify already dropped watches on deleted directories itself.
+            let _ = self.watcher.unwatch(&p);
+        }
+    }
+
+    fn sync(&mut self, path: PathBuf) {
+        let is_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+        if is_dir && path.starts_with(&self.scope.canonical_root) && self.scope.wants(&path) {
+            self.watch_tree(path, &mut HashSet::new());
+        } else {
+            self.forget_tree(&path);
+        }
+    }
+
+    /// Recompute the watch set from disk: add newly wanted directories, drop
+    /// ones that are gone or newly ignored.
+    fn rewalk(&mut self) {
+        let mut seen = HashSet::new();
+        self.watch_tree(self.scope.canonical_root.clone(), &mut seen);
+        let stale: Vec<PathBuf> = self
+            .watched
+            .iter()
+            .filter(|p| !seen.contains(*p))
+            .cloned()
+            .collect();
+        for p in stale {
+            self.watched.remove(&p);
+            let _ = self.watcher.unwatch(&p);
+        }
+    }
+
+    fn run(mut self, work: std::sync::mpsc::Receiver<DirWork>) {
+        while let Ok(first) = work.recv() {
+            // Coalesce a burst (e.g. `npm install` creating thousands of
+            // directories); one rewalk subsumes every sync in it.
+            let batch: Vec<DirWork> = std::iter::once(first).chain(work.try_iter()).collect();
+            let mut rewalk = false;
+            let mut syncs = Vec::new();
+            let mut barriers = Vec::new();
+            for item in batch {
+                match item {
+                    DirWork::Shutdown => return,
+                    DirWork::Rewalk => rewalk = true,
+                    DirWork::Sync(p) => syncs.push(p),
+                    DirWork::Barrier(ack) => barriers.push(ack),
+                }
+            }
+            if rewalk {
+                self.rewalk();
+            } else {
+                for p in syncs {
+                    self.sync(p);
+                }
+            }
+            for ack in barriers {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
 pub fn watch_repo(
     repo_path: &Path,
     vcs_kind: VcsKind,
@@ -404,6 +646,19 @@ pub fn watch_repo(
     let ignored_events = Arc::new(AtomicU64::new(0));
     let ignored_events_cb = ignored_events.clone();
 
+    // Per-directory backends: the callback runs on notify's event loop, which
+    // `watch()` blocks on, so watch-set changes go to a manager thread.
+    let (work_tx, work_rx) = std::sync::mpsc::channel::<DirWork>();
+    let dir_work = (!NATIVE_RECURSIVE).then(|| work_tx.clone());
+
+    let scope = WatchScope {
+        canonical_root: canonical_root.clone(),
+        vcs_kind,
+        vcs_dir: vcs_dir.clone(),
+        colocated_git_dir: colocated_git_dir.clone(),
+        filter: filter.clone(),
+    };
+
     let mut watcher =
         notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
             let Ok(event) = res else { return };
@@ -416,6 +671,10 @@ pub fn watch_repo(
                 // Lost events may include a nested ignore-file creation, which
                 // would otherwise leave the matcher permanently blind to it.
                 filter.reset_discovery();
+                // ...or directory creations, leaving new subtrees unwatched.
+                if let Some(work) = &dir_work {
+                    let _ = work.send(DirWork::Rewalk);
+                }
                 let _ = tx.send(WatchEvent::Change {
                     repo_path: repo_path_owned.clone(),
                     vcs_kind,
@@ -451,6 +710,19 @@ pub fn watch_repo(
             let verdict =
                 filter.process_event(&vcs_dir, colocated_git_dir.as_deref(), &event.paths);
 
+            // Keep the watch set in step with the tree. Queued before the
+            // change is reported, so whoever sees the change and then calls
+            // `RepoWatcher::settle` knows the new directory is watched.
+            if let Some(work) = &dir_work {
+                if verdict.rules_changed {
+                    let _ = work.send(DirWork::Rewalk);
+                } else if may_change_directories(&event.kind) {
+                    for p in &event.paths {
+                        let _ = work.send(DirWork::Sync(p.clone()));
+                    }
+                }
+            }
+
             // Drop events where all working-copy paths are ignored and there's
             // no relevant VCS-internal change.
             if working_copy_changed && vcs_change_hint.is_none() && verdict.all_ignored {
@@ -473,18 +745,53 @@ pub fn watch_repo(
             });
         })?;
 
-    // A single recursive watch on the repo root covers everything, including
-    // `.jj/` and `.git/` internals. Do not add separate watches for VCS dirs:
-    // overlapping watches deliver each event once per covering watch, which
-    // doubles (or triples) refresh work for every VCS operation.
+    if NATIVE_RECURSIVE {
+        // A single recursive watch on the repo root covers everything, including
+        // `.jj/` and `.git/` internals. Do not add separate watches for VCS dirs:
+        // overlapping watches deliver each event once per covering watch, which
+        // doubles (or triples) refresh work for every VCS operation.
+        watcher
+            .watch(repo_path, RecursiveMode::Recursive)
+            .context("failed to watch repo")?;
+        return Ok(RepoWatcher {
+            _backend: WatchBackend::Native(watcher),
+            ignored_events,
+        });
+    }
+
+    // One non-recursive watch per wanted directory. Each directory is watched
+    // exactly once, so no event is delivered twice.
     watcher
-        .watch(repo_path, RecursiveMode::Recursive)
+        .watch(&canonical_root, RecursiveMode::NonRecursive)
         .context("failed to watch repo")?;
+    let mut set = DirWatchSet {
+        watcher,
+        watched: std::collections::BTreeSet::from([canonical_root]),
+        scope,
+    };
+    set.rewalk();
+    std::thread::Builder::new()
+        .name("vcs-dir-watch".into())
+        .spawn(move || set.run(work_rx))
+        .context("failed to spawn directory watch thread")?;
 
     Ok(RepoWatcher {
-        _watcher: watcher,
+        _backend: WatchBackend::PerDir(DirWatchHandle { work: work_tx }),
         ignored_events,
     })
+}
+
+/// Event kinds that can create, remove or move a directory. File creates and
+/// removes are excluded: they cannot change which directories exist.
+fn may_change_directories(kind: &notify::EventKind) -> bool {
+    use notify::EventKind;
+    use notify::event::{CreateKind, ModifyKind, RemoveKind};
+    match kind {
+        EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File) => false,
+        EventKind::Create(_) | EventKind::Remove(_) => true,
+        EventKind::Modify(ModifyKind::Name(_)) => true,
+        EventKind::Modify(_) | EventKind::Access(_) | EventKind::Any | EventKind::Other => false,
+    }
 }
 
 #[cfg(test)]
@@ -1060,5 +1367,207 @@ mod tests {
     fn test_merge_hints_empty_returns_none() {
         let vcs_dir = Path::new("/repo/.git");
         assert_eq!(merge_vcs_hints(vcs_dir, VcsKind::Git, &[]), None);
+    }
+
+    /// Build a per-directory watch set over `root` with a no-op event handler.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn dir_watch_set(root: &Path, vcs_kind: VcsKind) -> DirWatchSet {
+        let canonical_root = root.canonicalize().unwrap();
+        let vcs_dir = canonical_root.join(match vcs_kind {
+            VcsKind::Jj => ".jj",
+            VcsKind::Git => ".git",
+        });
+        let colocated_git_dir = (vcs_kind == VcsKind::Jj)
+            .then(|| canonical_root.join(".git"))
+            .filter(|d| d.exists());
+        let mut set = DirWatchSet {
+            watcher: notify::recommended_watcher(|_: notify::Result<Event>| {}).unwrap(),
+            watched: std::collections::BTreeSet::new(),
+            scope: WatchScope {
+                canonical_root: canonical_root.clone(),
+                vcs_kind,
+                vcs_dir,
+                colocated_git_dir,
+                filter: IgnoreFilter::new(&canonical_root, vcs_kind),
+            },
+        };
+        set.rewalk();
+        set
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn watched_rel(set: &DirWatchSet) -> HashSet<String> {
+        let root = &set.scope.canonical_root;
+        set.watched
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn dir_watches_skip_ignored_trees_and_git_noise() {
+        use std::fs;
+        let dir = crate::test_util::create_git_repo();
+        let root = dir.path();
+        fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg/lib")).unwrap();
+        fs::create_dir_all(root.join("src/a")).unwrap();
+        fs::create_dir_all(root.join(".git/objects/ab")).unwrap();
+        fs::create_dir_all(root.join(".git/refs/heads/feature")).unwrap();
+        fs::create_dir_all(root.join(".git/refs/remotes/origin")).unwrap();
+        // Nested ignore file, discovered during the walk itself.
+        fs::create_dir_all(root.join(".workspaces/ws1/src")).unwrap();
+        fs::write(root.join(".workspaces/.gitignore"), "*\n").unwrap();
+
+        let watched = watched_rel(&dir_watch_set(root, VcsKind::Git));
+
+        for want in [
+            "",
+            "src",
+            "src/a",
+            ".git",
+            ".git/refs",
+            ".git/refs/heads/feature",
+            ".workspaces",
+        ] {
+            assert!(
+                watched.contains(want),
+                "{want:?} should be watched: {watched:?}"
+            );
+        }
+        for skip in [
+            "node_modules",
+            "node_modules/pkg",
+            ".git/objects",
+            ".git/objects/ab",
+            ".git/refs/remotes",
+            ".workspaces/ws1",
+        ] {
+            assert!(
+                !watched.contains(skip),
+                "{skip:?} should not be watched: {watched:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn dir_watches_skip_colocated_git_dir() {
+        let dir = crate::test_util::create_jj_repo();
+        let watched = watched_rel(&dir_watch_set(dir.path(), VcsKind::Jj));
+        assert!(watched.contains(".jj/repo"), "{watched:?}");
+        assert!(
+            !watched.iter().any(|p| p.starts_with(".git")),
+            "colocated .git events are always dropped, so it is not watched: {watched:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn dir_watches_follow_ignore_rule_changes() {
+        use std::fs;
+        let dir = crate::test_util::create_git_repo();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("gen/out")).unwrap();
+        let mut set = dir_watch_set(&root, VcsKind::Git);
+        assert!(watched_rel(&set).contains("gen/out"));
+
+        // Ignoring an already-watched tree drops its watches...
+        let gitignore = root.join(".gitignore");
+        fs::write(&gitignore, "gen/\n").unwrap();
+        let v = set.scope.filter.process_event(
+            &root.join(".git"),
+            None,
+            std::slice::from_ref(&gitignore),
+        );
+        assert!(v.rules_changed);
+        set.rewalk();
+        let watched = watched_rel(&set);
+        assert!(
+            !watched.contains("gen") && !watched.contains("gen/out"),
+            "{watched:?}"
+        );
+
+        // ...and un-ignoring it brings them back.
+        fs::write(&gitignore, "").unwrap();
+        set.scope
+            .filter
+            .process_event(&root.join(".git"), None, std::slice::from_ref(&gitignore));
+        set.rewalk();
+        assert!(watched_rel(&set).contains("gen/out"));
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    fn dir_watch_sync_adds_and_forgets_subtrees() {
+        use std::fs;
+        let dir = crate::test_util::create_git_repo();
+        let root = dir.path().canonicalize().unwrap();
+        let mut set = dir_watch_set(&root, VcsKind::Git);
+
+        // `mkdir -p new/deep` races the watch on `new`: syncing `new` must
+        // pick up `new/deep` too.
+        fs::create_dir_all(root.join("new/deep")).unwrap();
+        set.sync(root.join("new"));
+        assert!(watched_rel(&set).contains("new/deep"));
+
+        fs::rename(root.join("new"), root.join("moved")).unwrap();
+        set.sync(root.join("new"));
+        set.sync(root.join("moved"));
+        let watched = watched_rel(&set);
+        assert!(
+            !watched.contains("new") && !watched.contains("new/deep"),
+            "{watched:?}"
+        );
+        assert!(watched.contains("moved/deep"), "{watched:?}");
+    }
+
+    /// End to end: events inside an ignored tree never reach the callback,
+    /// and a directory created after startup gets watched.
+    #[tokio::test]
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    async fn test_watcher_does_not_watch_ignored_dirs() {
+        let dir = create_jj_repo().await;
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let watcher = watch_repo(&root, VcsKind::Jj, tx).unwrap();
+
+        // Wait until an event for `marker` arrives. inotify delivers one
+        // instance's events in order, so anything written before it has
+        // been seen (or was never watched).
+        async fn wait_for(rx: &mut mpsc::UnboundedReceiver<WatchEvent>, marker: &Path) {
+            let found = timeout(Duration::from_secs(10), async {
+                while let Some(ev) = rx.recv().await {
+                    if let WatchEvent::Change { changed_paths, .. } = ev
+                        && changed_paths.iter().any(|p| p == marker)
+                    {
+                        return;
+                    }
+                }
+            })
+            .await;
+            assert!(found.is_ok(), "no event for {}", marker.display());
+        }
+
+        std::fs::write(root.join("node_modules/pkg/index.js"), "x").unwrap();
+        let marker = root.join("marker1.txt");
+        std::fs::write(&marker, "x").unwrap();
+        wait_for(&mut rx, &marker).await;
+        assert_eq!(
+            watcher.ignored_events.load(Ordering::Relaxed),
+            0,
+            "node_modules/pkg must not be watched at all"
+        );
+
+        std::fs::create_dir(root.join("fresh")).unwrap();
+        wait_for(&mut rx, &root.join("fresh")).await;
+        watcher.settle();
+        let inner = root.join("fresh/code.rs");
+        std::fs::write(&inner, "fn main() {}").unwrap();
+        wait_for(&mut rx, &inner).await;
     }
 }

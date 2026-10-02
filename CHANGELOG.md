@@ -1,5 +1,17 @@
 # Unreleased
 
+- **the watcher no longer watches ignored directories on Linux**: notify's
+  recursive mode on inotify adds one OS watch per directory, so every
+  `node_modules/`, `target/` and other ignored tree cost watches (24k+ on a
+  real machine) and could exhaust the per-user inotify limit. The daemon now
+  walks the repo itself and watches only directories whose events it could
+  act on: non-ignored working-copy directories, `.jj/`, and the parts of
+  `.git/` it classifies (not `objects/`, `logs/`, `refs/remotes/`, ...; not
+  `.git/` at all in a colocated jj repo). New directories are picked up as they
+  appear, and an ignore-file change re-walks the tree, so newly ignored
+  directories drop their watches and un-ignored ones gain them. macOS and
+  Windows already watch trees natively and are unchanged.
+
 # v0.0.15
 
 - **nested-workspace files no longer leak into a repo's diff stats after
