@@ -3,6 +3,7 @@
 cargo-dist = "latest"
 hyperfine = "latest"
 "cargo:bacon" = "latest"
+cargo-release = "latest"
 
 [tasks.test]
 description = "Run tests with cargo nextest"
