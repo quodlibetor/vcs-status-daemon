@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 #MISE description="Run tests against the jj CLI matching the locked jj-lib\n\nRuns cargo nextest with jj on PATH pinned to the jj-lib version in\nCargo.lock: several tests compare the daemon's view of a repo with what\nthe jj CLI reports, so the two must be the same version. Extra arguments\ngo to `cargo nextest run`. See also `test:jj-latest`."
+#MISE depends=["build:tests"]
 set -euo pipefail
 
 pkgid=$(cargo pkgid jj-lib)

@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+#MISE description="Cut a release: bump version, date the changelog, gate, tag\n\nRun from a checkout whose @ is empty, on top of the commit to release.\nBumps the version in Cargo.toml/Cargo.lock by LEVEL (default patch),\nmoves the CHANGELOG's Unreleased entries under a new `# vX.Y.Z`\nheading, runs `gate` on that tree, then commits\n`chore(release): release X.Y.Z`, tags it vX.Y.Z and moves `main` to it.\nWith --push, pushes main and the tag, which starts the release workflow."
+#USAGE arg "[level]" default="patch" help="Which part of the version to bump" {
+#USAGE   choices "patch" "minor" "major"
+#USAGE }
+#USAGE flag "--push" help="Push main and the tag after tagging"
+set -euo pipefail
+
+level=${usage_level:-patch}
+push=${usage_push:-false}
+
+die() {
+  echo "release: $*" >&2
+  exit 1
+}
+
+if [[ -n "$(jj diff --summary -r @)" ]]; then
+  die "@ has changes; run from an empty working-copy commit"
+fi
+
+current=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+[[ "$current" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] ||
+  die "can't parse Cargo.toml version '$current'"
+major=${BASH_REMATCH[1]}
+minor=${BASH_REMATCH[2]}
+patch=${BASH_REMATCH[3]}
+case "$level" in
+  patch) patch=$((patch + 1)) ;;
+  minor) minor=$((minor + 1)) patch=0 ;;
+  major) major=$((major + 1)) minor=0 patch=0 ;;
+  *) die "unknown level '$level'" ;;
+esac
+version="$major.$minor.$patch"
+tag="v$version"
+
+if [[ -n "$(jj tag list "exact:$tag")" ]]; then
+  die "tag $tag already exists"
+fi
+
+# The Unreleased section must have entries: they become the release notes.
+unreleased=$(awk '
+  /^# Unreleased$/ { inside = 1; next }
+  inside && /^# / { exit }
+  inside && NF { print }
+' CHANGELOG.md)
+head -n 1 CHANGELOG.md | grep -qx '# Unreleased' ||
+  die "CHANGELOG.md must start with '# Unreleased'"
+[[ -n "$unreleased" ]] || die "CHANGELOG.md has no Unreleased entries"
+
+echo "release: $current -> $version"
+
+# From here on the working copy is edited; put it back if anything fails
+# before the release commit is described.
+committed=false
+restore() {
+  if [[ "$committed" == false ]]; then
+    echo "release: failed; restoring Cargo.toml, Cargo.lock, CHANGELOG.md" >&2
+    jj restore Cargo.toml Cargo.lock CHANGELOG.md
+  fi
+}
+trap restore EXIT
+
+sed -i "0,/^version = \"$current\"$/s//version = \"$version\"/" Cargo.toml
+cargo update --workspace --offline --quiet
+sed -i "1s/.*/# Unreleased\n\n# $tag/" CHANGELOG.md
+
+mise run --skip-tools gate
+
+jj describe -m "chore(release): release $version"
+committed=true
+jj new
+jj tag set "$tag" -r @-
+jj bookmark move main --to @-
+
+if [[ "$push" == true ]]; then
+  jj git push -b main
+  git push origin "refs/tags/$tag"
+  echo "release: pushed main and $tag; the Release workflow builds it"
+else
+  echo "release: tagged $tag; push with: jj git push -b main && git push origin refs/tags/$tag"
+fi

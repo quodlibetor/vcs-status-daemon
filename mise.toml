@@ -4,3 +4,27 @@ cargo-dist = "latest"
 hyperfine = "latest"
 "cargo:bacon" = "latest"
 cargo-release = "latest"
+
+[tasks."check:fmt"]
+description = "Check formatting with cargo fmt"
+run = "cargo fmt --check"
+
+[tasks."check:clippy"]
+description = "Run clippy on all targets and features, warnings denied"
+run = "cargo clippy --all-targets --all-features -- -D warnings"
+
+[tasks."build:tests"]
+description = """
+Build the test binaries once for the test tasks
+
+`cargo nextest run` builds through `cargo test --no-run`, so the test tasks
+depend on this and reuse its artifacts instead of racing to build them."""
+run = "cargo test --no-run --quiet"
+
+[tasks.gate]
+description = """
+Run every check CI runs, in parallel
+
+Fast checks are listed first so they start first. Stops the rest on the
+first failure. `release` runs this on the version-bumped tree."""
+depends = ["check:fmt", "check:clippy", "test", "test:jj-latest"]
