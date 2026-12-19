@@ -421,7 +421,10 @@ fn query_git_status_blocking_with_state(repo_path: &Path) -> Result<(RepoStatus,
                 .short_id()
                 .map(|buf| buf.as_str().unwrap_or("").to_string())
                 .unwrap_or_else(|_| format!("{:.7}", oid));
-            status.description = commit.summary().unwrap_or("").to_string();
+            status.description = commit
+                .summary_bytes()
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
 
             Some(commit.tree_id())
         } else {
