@@ -21,11 +21,11 @@
     {%- elif b.tracking == "sideways" %}{{ "⇕" | red }}
     {%- endif %}
   {%- endfor %}
-  {%- if conflict %} {{ "~" ~ file_mad_count | red }}
-  {%- elif files_modified_total > 0 %} {{ "!" ~ files_modified_total | yellow }}
+  {%- if conflict %} {{ ("~" ~ file_mad_count) | red }}
+  {%- elif files_modified_total > 0 %} {{ ("!" ~ files_modified_total) | yellow }}
   {%- endif -%}
-  {%- if files_added_total > 0 %} {{ "+" ~ files_added_total | yellow }}{% endif -%}
-  {%- if files_deleted_total > 0 %} {{ "-" ~ files_deleted_total | yellow }}{% endif -%}
+  {%- if files_added_total > 0 %} {{ ("+" ~ files_added_total) | yellow }}{% endif -%}
+  {%- if files_deleted_total > 0 %} {{ ("-" ~ files_deleted_total) | yellow }}{% endif -%}
 {%- elif is_git -%}
   {%- set dirty = file_mad_count_working_tree > 0 or file_mad_count_staged > 0 -%}
   {%- set has_untracked = untracked > 0 -%}
@@ -40,16 +40,16 @@
       {{ branch | green }}
     {%- endif -%}
   {%- else -%}
-    {{ "@" ~ commit_id | green }}
+    {{ ("@" ~ commit_id) | green }}
   {%- endif -%}
-  {%- if conflict %} {{ "~" ~ file_mad_count | red }}{% endif -%}
-  {%- if file_mad_count_staged > 0 %} {{ "+" ~ file_mad_count_staged | yellow }}{% endif -%}
-  {%- if file_mad_count_working_tree > 0 %} {{ "!" ~ file_mad_count_working_tree | yellow }}{% endif -%}
-  {%- if untracked > 0 %} {{ "?" ~ untracked | blue }}{% endif -%}
+  {%- if conflict %} {{ ("~" ~ file_mad_count) | red }}{% endif -%}
+  {%- if file_mad_count_staged > 0 %} {{ ("+" ~ file_mad_count_staged) | yellow }}{% endif -%}
+  {%- if file_mad_count_working_tree > 0 %} {{ ("!" ~ file_mad_count_working_tree) | yellow }}{% endif -%}
+  {%- if untracked > 0 %} {{ ("?" ~ untracked) | blue }}{% endif -%}
 {%- endif -%}
-{% if behind > 0 %} {{ "⇣" ~ behind | green }}{% endif -%}
-{% if ahead > 0 %} {{ "⇡" ~ ahead | green }}{% endif -%}
-{% if stashes > 0 %} {{ "*" ~ stashes | green }}{% endif -%}
+{% if behind > 0 %} {{ ("⇣" ~ behind) | green }}{% endif -%}
+{% if ahead > 0 %} {{ ("⇡" ~ ahead) | green }}{% endif -%}
+{% if stashes > 0 %} {{ ("*" ~ stashes) | green }}{% endif -%}
 {% if rebasing %} {{ "merge" | red }}{% endif -%}
 {% if divergent %} {{ "DIVERGENT" | red }}{% endif -%}
 {% if hidden %} {{ "HIDDEN" | yellow }}{% endif -%}

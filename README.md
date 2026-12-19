@@ -399,7 +399,7 @@ Colors are applied using Tera's filter syntax: `{{ value | green }}`. When `colo
 | `bright_cyan` | `\e[96m` |
 | `bright_white` | `\e[97m` |
 
-You can apply filters to variables (`{{ branch | green }}`), string literals (`{{ "CONFLICT" | bright_red }}`), or concatenated values (`{{ "+" ~ lines_added_total | bright_green }}`).
+You can apply filters to variables (`{{ branch | green }}`), string literals (`{{ "CONFLICT" | bright_red }}`), or concatenated values (`{{ ("+" ~ lines_added_total) | bright_green }}`). Filters bind tighter than `~`, so the parentheses matter: `{{ "+" ~ lines_added_total | bright_green }}` colors only the number.
 
 ### Built-in templates
 
@@ -476,6 +476,14 @@ my_icons = '''
 {% set immutable_icon = "IMMUTABLE" -%}
 {% set empty_icon = "(empty)" -%}
 {% set stale_icon = "STALE" -%}
+{% set ahead_icon = "^" -%}
+{% set behind_icon = "v" -%}
+{% set stash_icon = "*" -%}
+{% set files_icon = "f" -%}
+{% set lines_icon = "l" -%}
+{% set tracking_ahead = "^" -%}
+{% set tracking_behind = "v" -%}
+{% set tracking_sideways = "!" -%}
 {% set workspace_open = "(" -%}
 {% set workspace_close = ")" -%}
 {% include "detail.tera" %}'''
@@ -533,7 +541,7 @@ format = '''
 {%- if description %} {{ description | dim }}{% endif %}
 {%- elif is_git %}{% if has_branch %}{{ branch | blue }}{% else %}{{ commit_id | dim }}{% endif %}
 {%- endif %}
-{%- if file_mad_count > 0 %} {{ file_mad_count | bright_blue }}f {{ "+" ~ lines_added_total | bright_green }} {{ "-" ~ lines_removed_total | bright_red }}{% endif %}
+{%- if file_mad_count > 0 %} {{ file_mad_count | bright_blue }}f {{ ("+" ~ lines_added_total) | bright_green }} {{ ("-" ~ lines_removed_total) | bright_red }}{% endif %}
 {%- if empty %} {{ "empty" | yellow }}{% endif %}
 {%- if conflict %} {{ "conflict!" | bright_red }}{% endif %}'''
 ```

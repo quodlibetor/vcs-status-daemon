@@ -21,9 +21,9 @@
     {{ "|" | bright_black }}
     {%- set need_space = false -%}
     {%- if conflict %}{{ "✖" | red }}{% set need_space = true %}{% endif -%}
-    {%- if files_modified_total > 0 %}{% if need_space %} {% endif %}{{ "✚" ~ files_modified_total | blue }}{% set need_space = true %}{% endif -%}
-    {%- if files_added_total > 0 %}{% if need_space %} {% endif %}{{ "+" ~ files_added_total | blue }}{% set need_space = true %}{% endif -%}
-    {%- if files_deleted_total > 0 %}{% if need_space %} {% endif %}{{ "–" ~ files_deleted_total | blue }}{% set need_space = true %}{% endif -%}
+    {%- if files_modified_total > 0 %}{% if need_space %} {% endif %}{{ ("✚" ~ files_modified_total) | blue }}{% set need_space = true %}{% endif -%}
+    {%- if files_added_total > 0 %}{% if need_space %} {% endif %}{{ ("+" ~ files_added_total) | blue }}{% set need_space = true %}{% endif -%}
+    {%- if files_deleted_total > 0 %}{% if need_space %} {% endif %}{{ ("–" ~ files_deleted_total) | blue }}{% set need_space = true %}{% endif -%}
   {%- else -%}
     {{ "|" | bright_black }}{{ "✔" | bold | green }}
   {%- endif -%}
@@ -39,15 +39,15 @@
   {%- if any_status -%}
     {{ "|" | bright_black }}
     {%- set need_space = false -%}
-    {%- if file_mad_count_staged > 0 %}{{ "●" ~ file_mad_count_staged | red }}{% set need_space = true %}{% endif -%}
+    {%- if file_mad_count_staged > 0 %}{{ ("●" ~ file_mad_count_staged) | red }}{% set need_space = true %}{% endif -%}
     {%- if conflict %}{% if need_space %} {% endif %}{{ "✖" | red }}{% set need_space = true %}{% endif -%}
-    {%- if files_modified_working_tree > 0 %}{% if need_space %} {% endif %}{{ "✚" ~ files_modified_working_tree | blue }}{% set need_space = true %}{% endif -%}
-    {%- if files_added_working_tree > 0 %}{% if need_space %} {% endif %}{{ "+" ~ files_added_working_tree | blue }}{% set need_space = true %}{% endif -%}
-    {%- if files_deleted_working_tree > 0 %}{% if need_space %} {% endif %}{{ "–" ~ files_deleted_working_tree | blue }}{% set need_space = true %}{% endif -%}
+    {%- if files_modified_working_tree > 0 %}{% if need_space %} {% endif %}{{ ("✚" ~ files_modified_working_tree) | blue }}{% set need_space = true %}{% endif -%}
+    {%- if files_added_working_tree > 0 %}{% if need_space %} {% endif %}{{ ("+" ~ files_added_working_tree) | blue }}{% set need_space = true %}{% endif -%}
+    {%- if files_deleted_working_tree > 0 %}{% if need_space %} {% endif %}{{ ("–" ~ files_deleted_working_tree) | blue }}{% set need_space = true %}{% endif -%}
     {%- if untracked > 0 %}{% if need_space %} {% endif %}{{ "…" | cyan }}{% set need_space = true %}{% endif -%}
     {%- if behind > 0 %}{% if need_space %} {% endif %}{{ "↓" ~ behind }}{% set need_space = true %}{% endif -%}
     {%- if ahead > 0 %}{% if need_space %} {% endif %}{{ "↑" ~ ahead }}{% set need_space = true %}{% endif -%}
-    {%- if stashes > 0 %}{% if need_space %} {% endif %}{{ "⚑" ~ stashes | bold | blue }}{% set need_space = true %}{% endif -%}
+    {%- if stashes > 0 %}{% if need_space %} {% endif %}{{ ("⚑" ~ stashes) | bold | blue }}{% set need_space = true %}{% endif -%}
   {%- else -%}
     {{ "|" | bright_black }}{{ "✔" | bold | green }}
   {%- endif -%}

@@ -1,5 +1,31 @@
 # Unreleased
 
+- **templates now use Tera 2, which can break custom templates**. Built-in
+  templates render exactly as before. If you wrote your own, check it with
+  `vcs-status-daemon template format` and see Tera's
+  [migration guide](https://github.com/Keats/tera/blob/master/MIGRATION.md).
+  The changes most likely to matter in a prompt:
+  - filters bind tighter than `~`: `{{ "+" ~ n | green }}` now colors only
+    `n`; write `{{ ("+" ~ n) | green }}`.
+  - backslashes in strings are escapes: `"\"` no longer parses, write `"\\"`.
+  - `{{ bookmarks.0.name }}` is gone, use `{{ bookmarks[0].name }}`;
+    `{% if missing.field %}` errors when `missing` is undefined.
+  - `/` always produces a float (`{{ 4 / 2 }}` prints `2.0`) and float
+    values keep their `.0`.
+  - tests take keyword arguments (`is starting_with(pat="x")`,
+    `is containing(pat="x")`, `is divisible_by(divisor=2)`); `object` is now
+    `map`.
+  - removed or renamed filters/functions: `map`, `filter`, `slice`, `concat`,
+    `addslashes`, `spaceless`, `striptags`, `json_encode`, `urlencode`,
+    `slugify`, `filesizeformat`, `date`, `now()`, `get_env()`,
+    `get_random()` and macros; `as_str` is `str`,
+    `linebreaksbr` is `newlines_to_br`, `trim_start_matches(pat=)` is
+    `trim_start(pat=)`; `truncate` needs `length`, `int`/`float` lose
+    `default`.
+  - an unknown filter, function, test or included template is an error even
+    in a branch that never runs.
+  - template errors are now reported rustc-style with the offending line.
+
 - **the watcher no longer watches ignored directories on Linux**: notify's
   recursive mode on inotify adds one OS watch per directory, so every
   `node_modules/`, `target/` and other ignored tree cost watches (24k+ on a

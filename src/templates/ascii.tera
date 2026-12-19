@@ -17,5 +17,5 @@
 {% set tracking_behind = "v" -%}
 {% set tracking_sideways = "!" -%}
 {% set workspace_open = "/" -%}
-{% set workspace_close = "\" -%}
+{% set workspace_close = "\\" -%}
 {% include "detail.tera" %}

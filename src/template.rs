@@ -212,20 +212,28 @@ impl Default for RepoStatus {
 
 /// Build a color filter function that wraps its input in ANSI codes.
 /// When `color` is false, the filter is a no-op (returns input unchanged).
-fn make_color_filter(code: &'static str, color: bool) -> impl tera::Filter + 'static {
-    move |value: &tera::Value,
-          _args: &std::collections::HashMap<String, tera::Value>|
-          -> tera::Result<tera::Value> {
-        let s = match value {
-            tera::Value::String(s) => s.clone(),
-            tera::Value::Number(n) => n.to_string(),
-            tera::Value::Bool(b) => b.to_string(),
-            other => other.to_string(),
-        };
+///
+/// Tera hands filters undefined values rather than failing the lookup, so the
+/// filter rejects them itself: `{{ typo | red }}` must error like `{{ typo }}`
+/// does, not render as an empty string.
+fn make_color_filter(
+    code: &'static str,
+    color: bool,
+) -> impl Fn(&tera::Value, tera::Kwargs, &tera::State) -> tera::TeraResult<tera::Value>
++ Send
++ Sync
++ 'static {
+    move |value, _kwargs, _state| {
+        if value.is_undefined() {
+            return Err(tera::Error::message(
+                "Tried to color a variable that is undefined",
+            ));
+        }
+        let s = value.to_string();
         if color {
-            Ok(tera::Value::String(format!("{code}{s}\x1b[0m")))
+            Ok(tera::Value::from(format!("{code}{s}\x1b[0m")))
         } else {
-            Ok(tera::Value::String(s))
+            Ok(tera::Value::from(s))
         }
     }
 }
@@ -272,25 +280,27 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 ///
 /// If the array has more than `count` items, it is truncated and a synthetic
 /// bookmark with `display: "(+N more)"` is appended.
-fn make_limit_bookmarks_filter() -> impl tera::Filter {
-    move |value: &tera::Value,
-          args: &std::collections::HashMap<String, tera::Value>|
-          -> tera::Result<tera::Value> {
+fn make_limit_bookmarks_filter()
+-> impl Fn(&tera::Value, tera::Kwargs, &tera::State) -> tera::TeraResult<tera::Value>
++ Send
++ Sync
++ 'static {
+    move |value, kwargs, _state| {
         let arr = value
             .as_array()
-            .ok_or_else(|| tera::Error::msg("limit_bookmarks: expected an array"))?;
+            .ok_or_else(|| tera::Error::message("limit_bookmarks: expected an array"))?;
 
-        let count = args
-            .get("count")
+        let count = kwargs
+            .get::<&tera::Value>("count")?
             .and_then(|v| {
                 v.as_u64()
                     .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
             })
-            .ok_or_else(|| tera::Error::msg("limit_bookmarks: `count` argument is required"))?
+            .ok_or_else(|| tera::Error::message("limit_bookmarks: `count` argument is required"))?
             as usize;
 
-        let prioritize = args
-            .get("prioritize")
+        let prioritize = kwargs
+            .get::<&tera::Value>("prioritize")?
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
@@ -298,7 +308,10 @@ fn make_limit_bookmarks_filter() -> impl tera::Filter {
         let mut prioritized = Vec::new();
         let mut rest = Vec::new();
         for item in arr {
-            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let name = item
+                .get_from_path("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if !prioritize.is_empty() && glob_match(prioritize, name) {
                 prioritized.push(item.clone());
             } else {
@@ -310,54 +323,45 @@ fn make_limit_bookmarks_filter() -> impl tera::Filter {
         sorted.extend(rest);
 
         if sorted.len() <= count {
-            return Ok(tera::Value::Array(sorted));
+            return Ok(tera::Value::from(sorted));
         }
 
         let overflow = sorted.len() - count;
         sorted.truncate(count);
 
         // Append synthetic "(+N more)" bookmark
-        let mut overflow_obj = serde_json::Map::new();
-        overflow_obj.insert("name".to_string(), tera::Value::String(String::new()));
-        overflow_obj.insert(
-            "display".to_string(),
-            tera::Value::String(format!("(+{overflow} more)")),
-        );
-        overflow_obj.insert(
-            "distance".to_string(),
-            tera::Value::Number(serde_json::Number::from(0)),
-        );
-        overflow_obj.insert(
-            "tracking".to_string(),
-            tera::Value::String("untracked".to_string()),
-        );
-        sorted.push(tera::Value::Object(overflow_obj));
+        sorted.push(tera::Value::try_from_serializable(&Bookmark {
+            name: String::new(),
+            distance: 0,
+            display: format!("(+{overflow} more)"),
+            tracking: TrackingStatus::Untracked,
+        })?);
 
-        Ok(tera::Value::Array(sorted))
+        Ok(tera::Value::from(sorted))
     }
 }
 
-/// Create a Tera instance with color filters registered.
 /// Format a tera error with its full cause chain for actionable diagnostics.
+///
+/// Tera's syntax and rendering errors are rustc-style reports that start with
+/// `error: `; that prefix is dropped since callers prepend `template error: `.
 fn format_tera_error(err: &tera::Error) -> String {
-    use std::fmt::Write;
-    let mut msg = err.to_string();
+    let report = err.to_string();
+    let mut msg = match report.strip_prefix("error: ") {
+        Some(rest) => rest.to_string(),
+        None => report,
+    };
     let mut source = std::error::Error::source(err);
     while let Some(cause) = source {
-        write!(msg, "\n  caused by: {cause}").unwrap();
+        msg.push_str(&format!("\n  caused by: {cause}"));
         source = std::error::Error::source(cause);
     }
     msg
 }
 
+/// Create a Tera instance with color filters registered.
 fn build_tera(template: &str, color: bool) -> Result<Tera, tera::Error> {
     let mut tera = Tera::default();
-    // Only parse the shared detail template when it's actually referenced —
-    // parsing it dominates compile cost for templates that don't include it.
-    if template.contains("detail.tera") {
-        tera.add_raw_template("detail.tera", DETAIL_FORMAT)?;
-    }
-    tera.add_raw_template("tpl", template)?;
 
     // Register a filter for each color name (lowercase).
     // Usage: {{ branch | green }}, {{ "CONFLICT" | bright_red }}
@@ -389,95 +393,124 @@ fn build_tera(template: &str, color: bool) -> Result<Tera, tera::Error> {
 
     tera.register_filter("limit_bookmarks", make_limit_bookmarks_filter());
 
+    // Tera rejects templates that reference unregistered filters, so templates
+    // are added only after every filter is registered.
+    // Only parse the shared detail template when it's actually referenced —
+    // parsing it dominates compile cost for templates that don't include it.
+    if template.contains("detail.tera") {
+        tera.add_raw_template("detail.tera", DETAIL_FORMAT)?;
+    }
+    tera.add_raw_template("tpl", template)?;
+
     Ok(tera)
 }
 
+/// Destination for the template variables produced by [`insert_template_vars`].
+trait TemplateVarSink {
+    fn put<T: Serialize + ?Sized>(&mut self, name: &'static str, value: &T);
+}
+
+impl TemplateVarSink for tera::Context {
+    fn put<T: Serialize + ?Sized>(&mut self, name: &'static str, value: &T) {
+        self.insert(name, value);
+    }
+}
+
+impl TemplateVarSink for serde_json::Map<String, serde_json::Value> {
+    fn put<T: Serialize + ?Sized>(&mut self, name: &'static str, value: &T) {
+        self.insert(name.to_string(), serde_json::json!(value));
+    }
+}
+
 /// Build the Tera template context for a `RepoStatus`.
-///
-/// This is the exact set of variables available to templates.
 fn build_template_context(status: &RepoStatus) -> tera::Context {
     let mut ctx = tera::Context::new();
+    insert_template_vars(status, &mut ctx);
+    ctx
+}
 
+/// Insert the template variables for a `RepoStatus` into `ctx`.
+///
+/// This is the exact set of variables available to templates.
+fn insert_template_vars(status: &RepoStatus, ctx: &mut impl TemplateVarSink) {
     // VCS type
-    ctx.insert("is_jj", &status.is_jj);
-    ctx.insert("is_git", &status.is_git);
+    ctx.put("is_jj", &status.is_jj);
+    ctx.put("is_git", &status.is_git);
 
     // Shared
-    ctx.insert("commit_id", &status.commit_id);
-    ctx.insert("description", &status.description);
-    ctx.insert("empty", &status.empty);
-    ctx.insert("conflict", &status.conflict);
+    ctx.put("commit_id", &status.commit_id);
+    ctx.put("description", &status.description);
+    ctx.put("empty", &status.empty);
+    ctx.put("conflict", &status.conflict);
 
     // Unstaged changes (working tree vs index for git, full @ diff for jj)
-    ctx.insert(
+    ctx.put(
         "file_mad_count_working_tree",
         &status.file_mad_count_working_tree,
     );
-    ctx.insert("lines_added_working_tree", &status.lines_added_working_tree);
-    ctx.insert(
+    ctx.put("lines_added_working_tree", &status.lines_added_working_tree);
+    ctx.put(
         "lines_removed_working_tree",
         &status.lines_removed_working_tree,
     );
-    ctx.insert(
+    ctx.put(
         "files_modified_working_tree",
         &status.files_modified_working_tree,
     );
-    ctx.insert("files_added_working_tree", &status.files_added_working_tree);
-    ctx.insert(
+    ctx.put("files_added_working_tree", &status.files_added_working_tree);
+    ctx.put(
         "files_deleted_working_tree",
         &status.files_deleted_working_tree,
     );
 
     // Staged changes (index vs HEAD for git, always 0 for jj)
-    ctx.insert("file_mad_count_staged", &status.file_mad_count_staged);
-    ctx.insert("lines_added_staged", &status.lines_added_staged);
-    ctx.insert("lines_removed_staged", &status.lines_removed_staged);
-    ctx.insert("files_modified_staged", &status.files_modified_staged);
-    ctx.insert("files_added_staged", &status.files_added_staged);
-    ctx.insert("files_deleted_staged", &status.files_deleted_staged);
+    ctx.put("file_mad_count_staged", &status.file_mad_count_staged);
+    ctx.put("lines_added_staged", &status.lines_added_staged);
+    ctx.put("lines_removed_staged", &status.lines_removed_staged);
+    ctx.put("files_modified_staged", &status.files_modified_staged);
+    ctx.put("files_added_staged", &status.files_added_staged);
+    ctx.put("files_deleted_staged", &status.files_deleted_staged);
 
     // Total changes (working tree vs HEAD for git, same as unstaged for jj)
-    ctx.insert("file_mad_count", &status.file_mad_count);
-    ctx.insert("lines_added_total", &status.lines_added_total);
-    ctx.insert("lines_removed_total", &status.lines_removed_total);
-    ctx.insert("files_modified_total", &status.files_modified_total);
-    ctx.insert("files_added_total", &status.files_added_total);
-    ctx.insert("files_deleted_total", &status.files_deleted_total);
+    ctx.put("file_mad_count", &status.file_mad_count);
+    ctx.put("lines_added_total", &status.lines_added_total);
+    ctx.put("lines_removed_total", &status.lines_removed_total);
+    ctx.put("files_modified_total", &status.files_modified_total);
+    ctx.put("files_added_total", &status.files_added_total);
+    ctx.put("files_deleted_total", &status.files_deleted_total);
 
     // Git-only: untracked files
-    ctx.insert("untracked", &status.untracked);
+    ctx.put("untracked", &status.untracked);
 
     // jj-specific
-    ctx.insert("change_id", &status.change_id);
+    ctx.put("change_id", &status.change_id);
     let change_pfx = status.change_id_prefix_len.min(status.change_id.len());
-    ctx.insert("change_id_prefix", &status.change_id[..change_pfx]);
-    ctx.insert("change_id_rest", &status.change_id[change_pfx..]);
+    ctx.put("change_id_prefix", &status.change_id[..change_pfx]);
+    ctx.put("change_id_rest", &status.change_id[change_pfx..]);
     let commit_pfx = status.commit_id_prefix_len.min(status.commit_id.len());
-    ctx.insert("commit_id_prefix", &status.commit_id[..commit_pfx]);
-    ctx.insert("commit_id_rest", &status.commit_id[commit_pfx..]);
-    ctx.insert("bookmarks", &status.bookmarks);
-    ctx.insert("has_bookmarks", &!status.bookmarks.is_empty());
-    ctx.insert("divergent", &status.divergent);
-    ctx.insert("hidden", &status.hidden);
-    ctx.insert("immutable", &status.immutable);
+    ctx.put("commit_id_prefix", &status.commit_id[..commit_pfx]);
+    ctx.put("commit_id_rest", &status.commit_id[commit_pfx..]);
+    ctx.put("bookmarks", &status.bookmarks);
+    ctx.put("has_bookmarks", &!status.bookmarks.is_empty());
+    ctx.put("divergent", &status.divergent);
+    ctx.put("hidden", &status.hidden);
+    ctx.put("immutable", &status.immutable);
 
     // git-specific
-    ctx.insert("branch", &status.branch);
-    ctx.insert("has_branch", &!status.branch.is_empty());
-    ctx.insert("rebasing", &status.rebasing);
-    ctx.insert("ahead", &status.ahead);
-    ctx.insert("behind", &status.behind);
-    ctx.insert("stashes", &status.stashes);
+    ctx.put("branch", &status.branch);
+    ctx.put("has_branch", &!status.branch.is_empty());
+    ctx.put("rebasing", &status.rebasing);
+    ctx.put("ahead", &status.ahead);
+    ctx.put("behind", &status.behind);
+    ctx.put("stashes", &status.stashes);
 
     // Workspace/worktree
-    ctx.insert("workspace_name", &status.workspace_name);
-    ctx.insert("is_default_workspace", &status.is_default_workspace);
+    ctx.put("workspace_name", &status.workspace_name);
+    ctx.put("is_default_workspace", &status.is_default_workspace);
 
     // Staleness
-    ctx.insert("is_stale", &status.is_stale);
-    ctx.insert("refresh_error", &status.refresh_error);
-
-    ctx
+    ctx.put("is_stale", &status.is_stale);
+    ctx.put("refresh_error", &status.refresh_error);
 }
 
 /// A pre-compiled template ready for repeated rendering.
@@ -515,7 +548,7 @@ impl CompiledTemplate {
     ) -> String {
         let mut ctx = build_template_context(status);
         for (key, value) in vars {
-            ctx.insert(key, value);
+            ctx.insert(key.clone(), value);
         }
         self.render_context(&ctx)
     }
@@ -555,7 +588,9 @@ pub fn format_status_with_vars(
 /// This includes derived variables (`change_id_prefix`, `has_bookmarks`, etc.)
 /// that are available in templates but not directly on the struct.
 pub fn template_variables(status: &RepoStatus) -> serde_json::Value {
-    build_template_context(status).into_json()
+    let mut vars = serde_json::Map::new();
+    insert_template_vars(status, &mut vars);
+    serde_json::Value::Object(vars)
 }
 
 /// Result of annotating a template with variable values.
@@ -586,7 +621,7 @@ pub fn debug_template(status: &RepoStatus, template: &str, color: bool) -> Debug
     let resolved = inline_includes(template);
 
     // Build lookup map from template context
-    let ctx_json = build_template_context(status).into_json();
+    let ctx_json = template_variables(status);
     let vars: HashMap<&str, &serde_json::Value> = match &ctx_json {
         serde_json::Value::Object(map) => map.iter().map(|(k, v)| (k.as_str(), v)).collect(),
         _ => HashMap::new(),
@@ -1123,7 +1158,7 @@ format = '''
 {% set files_icon = "f" -%}
 {% set lines_icon = "l" -%}
 {% set workspace_open = "/" -%}
-{% set workspace_close = "\" -%}
+{% set workspace_close = "\\" -%}
 {% include "detail.tera" %}'''
 "#;
         let config: Config = toml::from_str(toml_str).unwrap();
@@ -1833,18 +1868,55 @@ format = '''
     }
 
     #[test]
-    fn test_template_error_includes_cause() {
+    fn test_template_error_includes_location() {
         let status = RepoStatus::default();
         let broken = "{{ foo";
         let formatted = format_status(&status, broken, false);
-        assert!(
-            formatted.starts_with("template error:"),
-            "expected template error prefix: {formatted:?}"
+        assert_eq!(
+            formatted,
+            "template error: Unexpected end of input\n --> tpl:1:7\n  |\n1 | {{ foo\n  |       ^"
         );
+    }
+
+    #[test]
+    fn test_color_filter_rejects_undefined() {
+        let status = RepoStatus::default();
+        let formatted = format_status(&status, "{{ typo | red }}", false);
         assert!(
-            formatted.contains("caused by:"),
-            "expected cause chain in error: {formatted:?}"
+            formatted.starts_with("template error: Tried to color a variable that is undefined"),
+            "expected undefined error: {formatted:?}"
         );
+    }
+
+    #[test]
+    fn test_concat_is_colored_whole() {
+        // `"~" ~ n | color` colors only `n`, so built-in templates parenthesize
+        // the concatenation to color the symbol along with the count.
+        let status = RepoStatus {
+            is_git: true,
+            branch: "main".to_string(),
+            file_mad_count: 1,
+            files_modified_total: 1,
+            ..Default::default()
+        };
+        let formatted = format_status(&status, ASCII_FORMAT, true);
+        assert!(
+            formatted.contains("\x1b[93m~1\x1b[0m"),
+            "expected symbol and count colored together: {formatted:?}"
+        );
+    }
+
+    #[test]
+    fn test_ascii_workspace_backslash() {
+        let status = RepoStatus {
+            is_git: true,
+            branch: "main".to_string(),
+            workspace_name: "wt".to_string(),
+            is_default_workspace: false,
+            ..Default::default()
+        };
+        let formatted = format_status(&status, ASCII_FORMAT, false);
+        assert_eq!(formatted, "+- main /wt\\");
     }
 
     // ── gitstatus template ──────────────────────────────────────────
@@ -2531,7 +2603,10 @@ format = '''
             err.starts_with("template error:"),
             "expected template error prefix: {err:?}"
         );
-        assert!(err.contains("caused by:"), "expected cause chain: {err:?}");
+        assert!(
+            err.contains("--> tpl:1:7"),
+            "expected error location: {err:?}"
+        );
     }
 
     #[test]
