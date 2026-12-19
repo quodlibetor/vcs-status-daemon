@@ -130,3 +130,81 @@ pub fn create_git_repo_in(path: &Path) {
     repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
         .unwrap();
 }
+
+/// Environment variable naming the `jj` binary tests run. Unset means `jj`
+/// from `PATH`, which must then be the same version as the jj-lib we build
+/// against (`mise run test` arranges that); set it to test against another
+/// jj, such as the latest release (`mise run test:jj-latest`).
+const TEST_JJ_ENV: &str = "VCS_STATUS_DAEMON_TEST_JJ";
+
+/// The `jj` binary every test that shells out to the jj CLI must spawn.
+pub fn jj_bin() -> std::ffi::OsString {
+    std::env::var_os(TEST_JJ_ENV).unwrap_or_else(|| "jj".into())
+}
+
+/// The jj-lib version in Cargo.lock: the jj CLI version tests are pinned to.
+fn locked_jj_lib_version() -> String {
+    let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+    let lock: toml::Table = std::fs::read_to_string(&lock_path)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let packages = lock["package"].as_array().unwrap();
+    let jj_lib = packages
+        .iter()
+        .find(|p| p["name"].as_str() == Some("jj-lib"))
+        .unwrap();
+    jj_lib["version"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn jj_cli_matches_jj_lib() {
+    if std::env::var_os(TEST_JJ_ENV).is_some() {
+        // An explicitly chosen jj is allowed to differ from jj-lib.
+        return;
+    }
+    let output = std::process::Command::new(jj_bin())
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "`jj --version` failed");
+    // `jj 0.48.0-<commit>` for builds from git, `jj 0.48.0` for releases.
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let cli_version = stdout
+        .trim()
+        .strip_prefix("jj ")
+        .and_then(|v| v.split('-').next())
+        .unwrap()
+        .to_string();
+    let lib_version = locked_jj_lib_version();
+    assert_eq!(
+        cli_version, lib_version,
+        "the jj on PATH is {cli_version} but jj-lib is {lib_version}; tests that \
+         compare against the jj CLI need the same version. Run `mise run test`, \
+         or set {TEST_JJ_ENV} to test against a specific jj."
+    );
+}
+
+#[test]
+fn tests_spawn_jj_through_jj_bin() {
+    let needle = concat!("Command::new(", "\"jj\")");
+    let mut offenders = Vec::new();
+    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && std::fs::read_to_string(&path).unwrap().contains(needle)
+            {
+                offenders.push(path);
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "spawn jj with `Command::new(test_util::jj_bin())` so the pinned/latest \
+         jj selection applies: {offenders:?}"
+    );
+}

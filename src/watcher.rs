@@ -883,7 +883,7 @@ mod tests {
         let _watcher = watch_repo(dir.path(), VcsKind::Jj, tx).unwrap();
 
         // Make a jj operation
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["describe", "-m", "test"])
             .current_dir(dir.path())
             .output()

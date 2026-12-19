@@ -3077,7 +3077,7 @@ mod tests {
     use crate::test_util::create_jj_repo_async as create_jj_repo;
 
     async fn jj_cmd(repo: &Path, args: &[&str]) -> String {
-        let output = Command::new("jj")
+        let output = Command::new(crate::test_util::jj_bin())
             .args(args)
             .current_dir(repo)
             .output()

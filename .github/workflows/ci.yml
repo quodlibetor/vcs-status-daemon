@@ -43,18 +43,25 @@ jobs:
       - run: cargo fmt --check
 
   test:
-    name: Test
+    name: Test (jj ${{ matrix.jj }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # pinned: the jj CLI matching the locked jj-lib.
+        # latest: the newest jj release; skipped when it is the pinned one.
+        jj: [pinned, latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
-      - uses: taiki-e/install-action@cargo-binstall
-      - name: Install jj
-        run: |
-          cargo binstall --no-confirm --force --strategies crate-meta-data jj-cli
-          jj --version
+      - uses: jdx/mise-action@v2
+        with:
+          install: false
       - name: Build tests
         run: cargo test --no-run
-      - run: cargo nextest run --no-fail-fast
+      - if: matrix.jj == 'pinned'
+        run: mise run --skip-tools test -- --no-fail-fast
+      - if: matrix.jj == 'latest'
+        run: mise run --skip-tools test:jj-latest -- --no-fail-fast

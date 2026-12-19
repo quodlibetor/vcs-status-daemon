@@ -2439,7 +2439,7 @@ mod tests {
         );
 
         // Make a change
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["describe", "-m", "changed"])
             .current_dir(dir.path())
             .output()
@@ -2499,14 +2499,14 @@ mod tests {
         let dir_a = create_jj_repo().await;
         let dir_b = create_jj_repo().await;
 
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["bookmark", "create", "main", "-r", "@"])
             .current_dir(dir_a.path())
             .output()
             .await
             .unwrap();
 
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["bookmark", "create", "develop", "-r", "@"])
             .current_dir(dir_b.path())
             .output()
@@ -2559,7 +2559,7 @@ mod tests {
         );
 
         // Mutate both repos: describe repo A, write a file in repo B
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["describe", "-m", "alpha-change"])
             .current_dir(dir_a.path())
             .output()
@@ -2570,7 +2570,7 @@ mod tests {
             .await
             .unwrap();
         // Snapshot so jj-lib sees the working copy change
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["status"])
             .current_dir(dir_b.path())
             .output()
@@ -2608,14 +2608,14 @@ mod tests {
         );
 
         // Mutate again: describe repo B, add a bookmark to repo A
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["describe", "-m", "beta-change"])
             .current_dir(dir_b.path())
             .output()
             .await
             .unwrap();
 
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["bookmark", "create", "feature", "-r", "@"])
             .current_dir(dir_a.path())
             .output()
@@ -2685,14 +2685,14 @@ mod tests {
 
         // Build history: two committed changes, then WC with one new file
         std::fs::write(dir.path().join("a.txt"), "aaa\n").unwrap();
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["commit", "-m", "first"])
             .current_dir(dir.path())
             .output()
             .await
             .unwrap();
         std::fs::write(dir.path().join("b.txt"), "bbb\n").unwrap();
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["commit", "-m", "second"])
             .current_dir(dir.path())
             .output()
@@ -2700,7 +2700,7 @@ mod tests {
             .unwrap();
         std::fs::write(dir.path().join("c.txt"), "ccc\n").unwrap();
         // Snapshot so jj sees the file
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["status"])
             .current_dir(dir.path())
             .output()
@@ -2720,7 +2720,7 @@ mod tests {
         );
 
         // Set a bookmark to a past revision (2 commits back)
-        Command::new("jj")
+        Command::new(crate::test_util::jj_bin())
             .args(["bookmark", "set", "-r", "@--", "test-bm"])
             .current_dir(dir.path())
             .output()

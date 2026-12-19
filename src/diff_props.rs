@@ -438,7 +438,7 @@ impl Harness {
         // fails fast (treated as a no-op) instead of hanging the campaign.
         // The value must be quoted — a bare `false` parses as a TOML boolean,
         // which jj >= 0.42 rejects for ui.editor, failing every command.
-        let output = Command::new("jj")
+        let output = Command::new(crate::test_util::jj_bin())
             .args(["--config", r#"ui.editor="false""#])
             .args(args)
             .current_dir(dir)
@@ -462,7 +462,7 @@ impl Harness {
     /// Tolerant stdout capture in an explicit directory: `None` on failure
     /// (e.g. a stale workspace) instead of asserting like `jj_stdout`.
     fn jj_stdout_in(&mut self, dir: &Path, args: &[&str]) -> Option<String> {
-        let output = Command::new("jj")
+        let output = Command::new(crate::test_util::jj_bin())
             .args(["--config", r#"ui.editor="false""#])
             .args(args)
             .current_dir(dir)
@@ -487,7 +487,7 @@ impl Harness {
     /// convergence check. Any snapshot op this creates is covered by the
     /// caller's subsequent op-event delivery.
     fn probe_watched_stale(&mut self) {
-        let output = Command::new("jj")
+        let output = Command::new(crate::test_util::jj_bin())
             .args(["--config", r#"ui.editor="false""#])
             .args(["log", "--no-graph", "-r", "@", "-T", "\"\""])
             .current_dir(&self.root)
@@ -515,7 +515,7 @@ impl Harness {
     /// the second workspace rebasing an entangled watched @), so every
     /// watched-dir query must tolerate it. Any other failure panics.
     fn jj_stdout(&mut self, args: &[&str]) -> Option<String> {
-        let output = Command::new("jj")
+        let output = Command::new(crate::test_util::jj_bin())
             .args(["--config", r#"ui.editor="false""#])
             .args(args)
             .current_dir(&self.root)

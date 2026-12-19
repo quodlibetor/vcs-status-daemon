@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+#MISE description="Run tests against the latest jj CLI, if newer than jj-lib\n\nRuns cargo nextest with VCS_STATUS_DAEMON_TEST_JJ set to the latest jj\nrelease, to catch differences between the locked jj-lib and the jj users\nactually run. Skips when the latest jj is the pinned one, which\n`mise run test` already covers. Extra arguments go to `cargo nextest run`."
+set -euo pipefail
+
+pkgid=$(cargo pkgid jj-lib)
+pinned=${pkgid##*@}
+latest=$(mise latest jj)
+if [[ "$latest" == "$pinned" ]]; then
+  echo "latest jj ($latest) is the pinned version; nothing extra to test"
+  exit 0
+fi
+jj_path=$(mise exec "jj@$latest" -- which jj)
+echo "testing against jj $latest (jj-lib is $pinned): $jj_path"
+VCS_STATUS_DAEMON_TEST_JJ="$jj_path" exec cargo nextest run "$@"
