@@ -1,8 +1,11 @@
 use anyhow::{Context, Result};
-use futures::StreamExt;
-use jj_lib::backend::CommitId;
+use futures::{FutureExt as _, StreamExt};
+use jj_lib::backend::{CommitId, MergedTreeValueExt as _};
 use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
 use jj_lib::conflicts::ConflictMarkerStyle;
+use jj_lib::default_backend_factories::{
+    default_backend_factories, default_working_copy_factories,
+};
 use jj_lib::diff::DiffHunkKind;
 use jj_lib::diff_presentation::{LineCompareMode, diff_by_line};
 use jj_lib::fileset::FilesetAliasesMap;
@@ -10,14 +13,13 @@ use jj_lib::hex_util::encode_reverse_hex;
 use jj_lib::matchers::EverythingMatcher;
 use jj_lib::object_id::ObjectId;
 use jj_lib::ref_name::{RemoteName, WorkspaceName};
-use jj_lib::repo::{Repo, StoreFactories};
+use jj_lib::repo::Repo;
 use jj_lib::revset::{
     self, RevsetAliasesMap, RevsetDiagnostics, RevsetExtensions, RevsetParseContext,
     RevsetWorkspaceContext, SymbolResolver,
 };
 use jj_lib::settings::UserSettings;
-use jj_lib::time_util::DatePatternContext;
-use jj_lib::workspace::{Workspace, default_working_copy_factories};
+use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, WorkspaceLoaderFactory as _};
 use serde::Deserialize as _;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -45,7 +47,8 @@ fn create_user_settings() -> Result<UserSettings> {
         .set_value("user.email", "vcs-status-daemon@localhost")
         .context("set user.email")?;
     config.add_layer(user_layer);
-    let settings = UserSettings::from_config(config).context("create UserSettings")?;
+    let settings = UserSettings::from_config_and_home_dir(config, dirs::home_dir())
+        .context("create UserSettings")?;
     Ok(SETTINGS.get_or_init(|| settings).clone())
 }
 
@@ -82,7 +85,7 @@ fn cached_config_table(path: &Path) -> Option<Arc<toml::Table>> {
 async fn materialized_content(
     store: &Arc<jj_lib::store::Store>,
     path: &jj_lib::repo_path::RepoPath,
-    value: jj_lib::merge::MergedTreeValue,
+    value: jj_lib::backend::MergedTreeValue,
     labels: &jj_lib::conflict_labels::ConflictLabels,
     marker_style: ConflictMarkerStyle,
 ) -> Option<Vec<u8>> {
@@ -381,7 +384,7 @@ pub struct JjRepoState {
     conflicted_paths: Vec<jj_lib::repo_path::RepoPathBuf>,
     /// Copy-record sources whose delete entry the copies stream dropped at
     /// the last rebuild WITHOUT leaving a paired target behind (jj-lib's
-    /// duplicate-record poisoning: the target became a plain add while
+    /// conflicting-record poisoning: the target became a plain add while
     /// `has_source` still suppressed the source's delete). gix re-runs
     /// detection on every diff, so these deletes resurface the moment no
     /// candidate absorbs them — re-derived every batch by the pairing pass.
@@ -585,7 +588,7 @@ async fn compute_per_file_diff_stats(
     // mirroring jj-lib's own materialized_diff_stream — serial awaits here
     // would bottleneck large diffs on backend read latency.
     let mut diff_stream = from_tree
-        .diff_stream_with_copies(to_tree, &EverythingMatcher, copy_records)
+        .diff_with_copies(to_tree, &EverythingMatcher, copy_records)
         .map(|entry| async move {
             let values = entry.values.ok()?;
             let (before, after) = futures::join!(
@@ -832,7 +835,7 @@ enum WcValue {
 /// both sides are tree-backed, contents otherwise (a value derived from
 /// disk gets ids from its content at snapshot time).
 struct WcEntry {
-    raw: Option<jj_lib::merge::MergedTreeValue>,
+    raw: Option<jj_lib::backend::MergedTreeValue>,
     value: WcValue,
 }
 
@@ -880,7 +883,7 @@ async fn tree_wc_value(
 async fn raw_wc_value(
     store: &Arc<jj_lib::store::Store>,
     path: &jj_lib::repo_path::RepoPath,
-    raw: jj_lib::merge::MergedTreeValue,
+    raw: jj_lib::backend::MergedTreeValue,
 ) -> WcEntry {
     use jj_lib::conflicts::{MaterializedTreeValue, materialize_tree_value};
 
@@ -1107,7 +1110,7 @@ async fn terms_equal_after_overrides(
         jj_lib::merge::Merge::resolved(b.clone()),
         unlabeled,
     );
-    let mut stream = tree_a.diff_stream(&tree_b, &EverythingMatcher);
+    let mut stream = tree_a.diff(&tree_b, &EverythingMatcher);
     while let Some(entry) = stream.next().await {
         if !collapsed_paths.contains(entry.path.as_internal_file_string()) {
             return false;
@@ -1138,7 +1141,7 @@ async fn gix_visible_content(state: &JjRepoState, rel: &str, disk: Vec<u8>) -> O
 
 /// Count parents that would produce a gix record for (source →
 /// target-with-this-content). gix re-detects on every diff, so a recorded
-/// pairing is only as durable as the current record count:
+/// pairing holds only while at least one parent still produces a record:
 /// - source invisible to jj → RENAME records: source present in the
 ///   parent's gix-visible tree, target absent there, source@parent content
 ///   >= 50% similar to the target's gix-visible content;
@@ -1354,10 +1357,10 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
         // copy-aware diff does — otherwise the target looks like a fresh
         // Add. The premise must be re-validated against the CURRENT state:
         // gix re-detects on every diff (rename records for invisible
-        // sources, copy records for visibly-modified ones). Exactly one
-        // record → the pairing holds; zero → void (resurfacing the
-        // suppressed delete if the source is gone); two or more → jj-lib's
-        // duplicate-record poisoning (plain-add target, delete dropped).
+        // sources, copy records for visibly-modified ones). Any record →
+        // the pairing holds (jj-lib collapses the identical record each
+        // merge parent reports into one); zero → void (resurfacing the
+        // suppressed delete if the source is gone).
         let base_renamed_from = state
             .base_file_stats
             .get(&rel_str)
@@ -1366,14 +1369,13 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
         let renamed_from = match base_renamed_from {
             Some(src) => {
                 match pairing_record_parents(state, &src, &rel_str, disk_content.as_deref()).await {
-                    1 => Some(src),
                     0 => {
                         if !source_visible_on_disk(state, &src).await {
                             resurrect_source = Some(src);
                         }
                         None
                     }
-                    _ => None,
+                    _ => Some(src),
                 }
             }
             None => None,
@@ -1696,7 +1698,7 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
             candidates.push((path.clone(), disk, gix_content));
         }
     }
-    // Deletes dropped by the base rebuild (duplicate-record poisoning) are
+    // Deletes dropped by the base rebuild (conflicting-record poisoning) are
     // re-derived every batch: gix re-runs detection per diff, so they
     // resurface as plain deletes the moment no candidate absorbs them.
     let dropped: HashSet<&String> = state.dropped_delete_sources.iter().collect();
@@ -1714,13 +1716,10 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
         // Crucially, the compared content is each parent's own gix-visible
         // blob — NOT the merged-parent materialization: a conflicted
         // source's marker text matches no parent-side blob, so jj pairs
-        // nothing and shows a plain delete + add. The number of
-        // record-producing parents decides the outcome: one → rename
-        // pairing; two or more → jj-lib's duplicate-record poisoning
-        // (`CopyRecords::add_records` discards duplicates: the target loses
-        // its origin and becomes a plain add, while the source's delete
-        // entry is still skipped by the stream's `has_source` check,
-        // silently vanishing).
+        // nothing and shows a plain delete + add. Any record-producing
+        // parent yields the rename pairing: `CopyRecords::add_records`
+        // collapses the identical (source, target) record each merge parent
+        // reports into one.
         for source_rel in sources {
             let Ok(source_path) = jj_lib::repo_path::RepoPathBuf::from_relative_path(&source_rel)
             else {
@@ -1756,16 +1755,16 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
                 continue;
             }
 
-            // Best candidate by per-parent similarity, tracking how many
-            // parents produce a record for it.
-            let mut best: Option<(usize, f32, usize)> = None;
+            // Best candidate by per-parent similarity among those some
+            // parent produces a record for.
+            let mut best: Option<(usize, f32)> = None;
             for (ci, (target_rel, _disk, gix_content)) in candidates.iter().enumerate() {
                 let Ok(target_path) =
                     jj_lib::repo_path::RepoPathBuf::from_relative_path(target_rel)
                 else {
                     continue;
                 };
-                let mut records = 0usize;
+                let mut has_record = false;
                 let mut score = 0.0f32;
                 for (pi, content) in &parent_contents {
                     let target_absent = parent_trees[*pi]
@@ -1777,15 +1776,15 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
                     }
                     let similarity = content_similarity(content, gix_content);
                     if similarity >= 0.5 {
-                        records += 1;
+                        has_record = true;
                         score = score.max(similarity);
                     }
                 }
-                if records > 0 && best.is_none_or(|(_, s, _)| score > s) {
-                    best = Some((ci, score, records));
+                if has_record && best.is_none_or(|(_, s)| score > s) {
+                    best = Some((ci, score));
                 }
             }
-            let Some((ci, _, records)) = best else {
+            let Some((ci, _)) = best else {
                 if dropped.contains(&source_rel) {
                     // No candidate absorbs this dropped delete any more —
                     // it resurfaces as a plain entry (jj re-runs copy
@@ -1831,10 +1830,6 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
                 continue;
             };
             let (target_rel, target_disk, _gix_content) = candidates.swap_remove(ci);
-            if records >= 2 {
-                staged.push((source_rel, None));
-                continue;
-            }
 
             let mut stats = diff_single_file(
                 &state.store,
@@ -1865,9 +1860,9 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
     // source's parent value (resolve_copy_source). This can fire
     // retroactively: modifying a file converts an existing plain add into a
     // copy of it, and reverting the file dissolves the copy (handled by the
-    // invalidation pass above plus this re-pairing). Duplicate records
-    // (source qualifying via multiple parents) are discarded by jj-lib,
-    // leaving the plain add.
+    // invalidation pass above plus this re-pairing). A source qualifying via
+    // several parents reports the same record from each; jj-lib collapses
+    // them into one, so the copy still pairs.
     let mut modified_sources: Vec<String> = Vec::new();
     let mut added_targets: Vec<String> = Vec::new();
     for path in &all_paths {
@@ -1905,7 +1900,7 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
             if target_gix.is_empty() {
                 continue;
             }
-            let mut best: Option<(&String, f32, usize)> = None;
+            let mut best: Option<(&String, f32)> = None;
             for source_rel in &modified_sources {
                 let Ok(source_path) =
                     jj_lib::repo_path::RepoPathBuf::from_relative_path(source_rel)
@@ -1926,7 +1921,7 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
                 if similarity < 0.5 {
                     continue;
                 }
-                let mut records = 0usize;
+                let mut has_record = false;
                 for tree in parent_trees.iter() {
                     let source_present = tree
                         .path_value(&source_path)
@@ -1937,19 +1932,16 @@ async fn apply_incremental_paths(state: &mut JjRepoState, changed_paths: &[PathB
                         .await
                         .is_ok_and(|value| value.is_absent());
                     if source_present && target_absent {
-                        records += 1;
+                        has_record = true;
                     }
                 }
-                if records > 0 && best.is_none_or(|(_, s, _)| similarity > s) {
-                    best = Some((source_rel, similarity, records));
+                if has_record && best.is_none_or(|(_, s)| similarity > s) {
+                    best = Some((source_rel, similarity));
                 }
             }
-            let Some((source_rel, _, records)) = best else {
+            let Some((source_rel, _)) = best else {
                 continue;
             };
-            if records >= 2 {
-                continue;
-            }
             let Ok(source_path) = jj_lib::repo_path::RepoPathBuf::from_relative_path(source_rel)
             else {
                 continue;
@@ -2052,15 +2044,14 @@ fn load_user_revset_aliases(aliases_map: &mut RevsetAliasesMap) {
 }
 
 /// Evaluate a revset expression with jj-cli's default aliases plus the
-/// user's overrides, passing the resulting revset to `f`.
+/// user's overrides.
 ///
 /// Returns `None` if the expression fails to parse, resolve, or evaluate.
-fn with_evaluated_revset<R>(
+async fn evaluate_revset(
     repo: &Arc<jj_lib::repo::ReadonlyRepo>,
     workspace_name: &WorkspaceName,
     expr: &str,
-    f: impl FnOnce(&dyn jj_lib::revset::Revset) -> R,
-) -> Option<R> {
+) -> Option<Box<dyn jj_lib::revset::Revset>> {
     // Build aliases map with defaults from jj-cli
     let mut aliases_map = RevsetAliasesMap::new();
     let _ = aliases_map.insert("trunk()", DEFAULT_TRUNK_ALIAS, None);
@@ -2076,7 +2067,7 @@ fn with_evaluated_revset<R>(
 
     let extensions = RevsetExtensions::new();
     let fileset_aliases = FilesetAliasesMap::new();
-    let repo_path_converter = jj_lib::repo_path::RepoPathUiConverter::Fs {
+    let repo_path_converter = jj_lib::ui_path::RepoPathUiConverter::Fs {
         cwd: std::path::PathBuf::new(),
         base: std::path::PathBuf::new(),
     };
@@ -2089,7 +2080,7 @@ fn with_evaluated_revset<R>(
         aliases_map: &aliases_map,
         local_variables: Default::default(),
         user_email: "",
-        date_pattern_context: DatePatternContext::from(chrono::Local::now()),
+        current_time: jiff::ZonedDateTime::now(),
         default_ignored_remote: Some(RemoteName::new("git")),
         fileset_aliases_map: &fileset_aliases,
         extensions: &extensions,
@@ -2102,26 +2093,26 @@ fn with_evaluated_revset<R>(
     let symbol_resolver = SymbolResolver::new(repo.as_ref(), extensions.symbol_resolvers());
     let resolved = expression
         .resolve_user_expression(repo.as_ref(), &symbol_resolver)
+        .await
         .ok()?;
 
-    let revset = resolved.evaluate(repo.as_ref()).ok()?;
-    Some(f(revset.as_ref()))
+    resolved.evaluate().ok()
 }
 
 /// Check if a commit is immutable by evaluating the `immutable_heads()::` revset.
 ///
 /// This uses jj's revset engine with the same default aliases as jj-cli,
 /// plus any user overrides from their jj config files.
-fn is_commit_immutable(
+async fn is_commit_immutable(
     repo: &Arc<jj_lib::repo::ReadonlyRepo>,
     workspace_name: &WorkspaceName,
     commit_id: &CommitId,
 ) -> bool {
-    with_evaluated_revset(repo, workspace_name, "::immutable_heads()", |revset| {
-        let containing = revset.containing_fn();
-        containing(commit_id).unwrap_or(false)
-    })
-    .unwrap_or(false)
+    let Some(revset) = evaluate_revset(repo, workspace_name, "::immutable_heads()").await else {
+        return false;
+    };
+    let containing = revset.containing_fn();
+    containing(commit_id).await.unwrap_or(false)
 }
 
 /// Walk ancestors via BFS to find bookmarks within `max_depth` commits.
@@ -2130,7 +2121,7 @@ fn is_commit_immutable(
 /// scans all bookmarks each time), we collect all bookmark target commit IDs
 /// upfront into a HashMap, then do a single ancestor walk checking membership.
 /// Classify the tracking status of a local bookmark vs its remote counterpart.
-fn classify_tracking(
+async fn classify_tracking(
     repo: &Arc<jj_lib::repo::ReadonlyRepo>,
     local_id: &CommitId,
     remote_id: &CommitId,
@@ -2139,8 +2130,14 @@ fn classify_tracking(
         return TrackingStatus::Tracked;
     }
     let index = repo.index();
-    let local_is_ancestor = index.is_ancestor(local_id, remote_id).unwrap_or(false);
-    let remote_is_ancestor = index.is_ancestor(remote_id, local_id).unwrap_or(false);
+    let local_is_ancestor = index
+        .is_ancestor(local_id, remote_id)
+        .await
+        .unwrap_or(false);
+    let remote_is_ancestor = index
+        .is_ancestor(remote_id, local_id)
+        .await
+        .unwrap_or(false);
     match (local_is_ancestor, remote_is_ancestor) {
         (true, false) => TrackingStatus::Behind, // local is ancestor of remote
         (false, true) => TrackingStatus::Ahead,  // remote is ancestor of local
@@ -2152,7 +2149,7 @@ fn classify_tracking(
 /// scanning tracked remote refs. Classification costs up to two ancestry
 /// walks per ref, so callers restrict it to the bookmarks actually shown
 /// rather than every bookmark in the repo.
-fn compute_tracking_statuses(
+async fn compute_tracking_statuses(
     repo: &Arc<jj_lib::repo::ReadonlyRepo>,
     view: &jj_lib::view::View,
     names: &HashSet<&str>,
@@ -2175,7 +2172,7 @@ fn compute_tracking_statuses(
         let Some(local_id) = local_target.as_normal() else {
             continue;
         };
-        let status = classify_tracking(repo, local_id, remote_id);
+        let status = classify_tracking(repo, local_id, remote_id).await;
         // If multiple remotes, escalate: Diverged > Ahead/Behind > Tracked
         result
             .entry(name)
@@ -2198,7 +2195,7 @@ fn compute_tracking_statuses(
     result
 }
 
-fn find_ancestor_bookmarks(
+async fn find_ancestor_bookmarks(
     repo: &Arc<jj_lib::repo::ReadonlyRepo>,
     view: &jj_lib::view::View,
     workspace_name: &WorkspaceName,
@@ -2229,29 +2226,48 @@ fn find_ancestor_bookmarks(
     // roughly `trunk()..@`, not the whole repo. If evaluation fails
     // (unusual store, broken user alias), the fallback walk runs instead.
     let expr = format!("::{} ~ ::trunk()", wc_id.hex());
-    let filtered = with_evaluated_revset(repo, workspace_name, &expr, |revset| {
-        let containing = revset.containing_fn();
-        collect_bookmarks_bfs(
-            repo,
-            &bookmark_targets,
-            wc_id,
-            max_depth,
-            &|id| containing(id).unwrap_or(true),
-            false,
-        )
-    });
+    let filtered = match evaluate_revset(repo, workspace_name, &expr).await {
+        Some(revset) => {
+            let containing = revset.containing_fn();
+            Some(
+                collect_bookmarks_bfs(
+                    repo,
+                    &bookmark_targets,
+                    wc_id,
+                    max_depth,
+                    &|id| {
+                        let contained = containing(id);
+                        async move { contained.await.unwrap_or(true) }.boxed_local()
+                    },
+                    false,
+                )
+                .await,
+            )
+        }
+        None => None,
+    };
     let mut bookmarks = match filtered {
         Some(Ok(found)) if !found.is_empty() => found,
         Some(Err(e)) => return Err(e),
         // Nothing on the current line: nearest ancestor bookmarks only (stop
         // at the first depth with a match, so `main+N` shows without dragging
         // in every stale bookmark behind it).
-        _ => collect_bookmarks_bfs(repo, &bookmark_targets, wc_id, max_depth, &|_| true, true)?,
+        _ => {
+            collect_bookmarks_bfs(
+                repo,
+                &bookmark_targets,
+                wc_id,
+                max_depth,
+                &|_| futures::future::ready(true).boxed_local(),
+                true,
+            )
+            .await?
+        }
     };
 
     // Classify tracking only for the bookmarks that will be displayed.
     let names: HashSet<&str> = bookmarks.iter().map(|b| b.name.as_str()).collect();
-    let tracking_statuses = compute_tracking_statuses(repo, view, &names);
+    let tracking_statuses = compute_tracking_statuses(repo, view, &names).await;
     for bookmark in &mut bookmarks {
         if let Some(status) = tracking_statuses.get(&bookmark.name) {
             bookmark.tracking = status.clone();
@@ -2268,12 +2284,12 @@ fn find_ancestor_bookmarks(
 /// With `nearest_only`, the walk stops after the first depth level that
 /// yielded any bookmark (BFS is level-ordered, so all same-distance
 /// bookmarks are still collected).
-fn collect_bookmarks_bfs(
+async fn collect_bookmarks_bfs(
     repo: &Arc<jj_lib::repo::ReadonlyRepo>,
     bookmark_targets: &HashMap<CommitId, Vec<String>>,
     wc_id: &CommitId,
     max_depth: u32,
-    in_branch: &dyn Fn(&CommitId) -> bool,
+    in_branch: &dyn Fn(&CommitId) -> futures::future::LocalBoxFuture<'_, bool>,
     nearest_only: bool,
 ) -> Result<Vec<Bookmark>> {
     let mut queue: VecDeque<(CommitId, u32)> = VecDeque::new();
@@ -2283,7 +2299,7 @@ fn collect_bookmarks_bfs(
 
     // Check bookmarks directly on the working copy commit (distance 0)
     if let Some(names) = bookmark_targets.get(wc_id)
-        && in_branch(wc_id)
+        && in_branch(wc_id).await
     {
         for name_str in names {
             if seen_names.insert(name_str.clone()) {
@@ -2316,7 +2332,7 @@ fn collect_bookmarks_bfs(
             continue;
         }
 
-        if !in_branch(&commit_id) {
+        if !in_branch(&commit_id).await {
             continue;
         }
 
@@ -2379,13 +2395,16 @@ struct JjWorkspaceLoader {
 /// Load a workspace from disk and keep the pieces needed for repeat loads.
 fn load_workspace_loader(repo_path: &Path) -> Result<JjWorkspaceLoader> {
     let settings = create_user_settings()?;
-    let workspace = Workspace::load(
-        &settings,
-        repo_path,
-        &StoreFactories::default(),
-        &default_working_copy_factories(),
-    )
-    .context("load jj workspace")?;
+    let workspace = DefaultWorkspaceLoaderFactory
+        .create(repo_path)
+        .and_then(|loader| {
+            loader.load(
+                &settings,
+                &default_backend_factories(),
+                &default_working_copy_factories(),
+            )
+        })
+        .context("load jj workspace")?;
     Ok(JjWorkspaceLoader {
         workspace_name: workspace.workspace_name().to_owned(),
         repo_loader: workspace.repo_loader().clone(),
@@ -2408,7 +2427,9 @@ async fn load_jj_repo_with(loader: &JjWorkspaceLoader, depth: u32) -> Result<JjL
     let workspace_name = loader.workspace_name.clone();
     let repo: Arc<jj_lib::repo::ReadonlyRepo> = loader
         .repo_loader
-        .load_at_head()
+        // `None`: a divergent-op reconcile done by this daemon is not
+        // attributed to the user's workspace.
+        .load_at_head(None)
         .await
         .context("load jj repo at head")?;
 
@@ -2423,7 +2444,7 @@ async fn load_jj_repo_with(loader: &JjWorkspaceLoader, depth: u32) -> Result<JjL
         .get_commit(&wc_id)
         .context("get working copy commit")?;
 
-    let parent_tree = commit.parent_tree(repo.as_ref()).await.ok();
+    let parent_tree = commit.parent_tree(repo.index()).await.ok();
     let parent_tree_ids = parent_tree
         .as_ref()
         .map(|t| t.tree_ids().clone())
@@ -2440,6 +2461,7 @@ async fn load_jj_repo_with(loader: &JjWorkspaceLoader, depth: u32) -> Result<JjL
     status.change_id = change_id_full[..id_len].to_string();
     status.change_id_prefix_len = repo
         .shortest_unique_change_id_prefix_len(commit.change_id())
+        .await
         .unwrap_or(id_len);
 
     let commit_id_hex = commit.id().hex();
@@ -2448,6 +2470,7 @@ async fn load_jj_repo_with(loader: &JjWorkspaceLoader, depth: u32) -> Result<JjL
     status.commit_id_prefix_len = repo
         .index()
         .shortest_unique_commit_id_prefix_len(commit.id())
+        .await
         .unwrap_or(id_len);
 
     status.description = commit
@@ -2458,14 +2481,19 @@ async fn load_jj_repo_with(loader: &JjWorkspaceLoader, depth: u32) -> Result<JjL
         .to_string();
 
     status.conflict = commit.has_conflict();
-    status.divergent = repo
-        .resolve_change_id(commit.change_id())
-        .ok()
-        .flatten()
-        .is_some_and(|targets| targets.visible_with_offsets().count() > 1);
-    status.hidden = commit.is_hidden(repo.as_ref()).unwrap_or(false);
-    status.immutable = is_commit_immutable(&repo, &workspace_name, &wc_id);
-    status.bookmarks = find_ancestor_bookmarks(&repo, view, &workspace_name, &wc_id, depth)?;
+    // One change-id lookup answers both flags. A lookup error leaves both
+    // false; a change missing from the index means the commit is hidden
+    // (the definition jj-lib's former `Commit::is_hidden` used).
+    (status.divergent, status.hidden) = match repo.resolve_change_id(commit.change_id()).await {
+        Ok(Some(targets)) => (
+            targets.visible_with_offsets().count() > 1,
+            !targets.has_visible(commit.id()),
+        ),
+        Ok(None) => (false, true),
+        Err(_) => (false, false),
+    };
+    status.immutable = is_commit_immutable(&repo, &workspace_name, &wc_id).await;
+    status.bookmarks = find_ancestor_bookmarks(&repo, view, &workspace_name, &wc_id, depth).await?;
     status.workspace_name = workspace_name.as_str().to_string();
     status.is_default_workspace = status.workspace_name == "default";
 
@@ -2500,7 +2528,7 @@ async fn compute_jj_full_status(
         )
         .await;
         // Record-source deletes the copies stream dropped without a paired
-        // target (duplicate-record poisoning) — see the field docs.
+        // target (conflicting-record poisoning) — see the field docs.
         let mut dropped: Vec<String> = copy_records
             .iter()
             .map(|record| record.source.as_internal_file_string().to_string())
@@ -2542,7 +2570,11 @@ async fn compute_jj_full_status(
     // Conflicted paths in the WC commit, for the writing-snapshot
     // simplification mirror (see `JjRepoState::conflicted_paths`).
     let conflicted_paths: Vec<jj_lib::repo_path::RepoPathBuf> = if commit_tree.has_conflict() {
-        commit_tree.conflicts().map(|(path, _)| path).collect()
+        commit_tree
+            .conflicts()
+            .map(|(path, _)| path)
+            .collect()
+            .await
     } else {
         Vec::new()
     };

@@ -1549,12 +1549,11 @@ mod regressions {
         );
     }
 
-    /// Soak-13 F1: soak12's poison scenario plus deleting the poisoned
-    /// target. With the add gone, gix finds no records at the next diff and
-    /// the previously-dropped source delete resurfaces: jj shows
-    /// `dir/sub/d.txt | 1 -`; the worker saw nothing.
+    /// Soak-13 F1: soak12's scenario plus deleting the rename target. With
+    /// the target gone there is no copy record at the next diff, so the
+    /// source's delete must show on its own: jj shows `dir/sub/d.txt | 1 -`.
     #[test]
-    fn soak13_poisoned_delete_resurfaces_when_target_deleted() {
+    fn soak13_source_delete_shows_when_rename_target_deleted() {
         replay(
             &[
                 Action::RemoteCommit {
@@ -1617,12 +1616,11 @@ mod regressions {
     }
 
     /// Soak-12: merge with a freshly added workspace's WC as the second
-    /// parent, then a rename whose source exists in both parents. jj's
-    /// duplicate-record poisoning shows the target as a plain add with the
-    /// delete dropped (`e.rs | 1 +` only); the worker paired it as a
-    /// zero-line rename.
+    /// parent, then a rename whose source exists in both parents. Both
+    /// parents' copy detection report the same record and jj keeps the
+    /// pairing: `{dir/sub/d.txt => e.rs} | 0`.
     #[test]
-    fn soak12_rename_after_workspace_merge_poisons() {
+    fn soak12_rename_after_workspace_merge_pairs() {
         replay(
             &[
                 Action::RemoteCommit {
@@ -2205,10 +2203,9 @@ mod regressions {
     }
 
     /// Soak-4: directory move under a merge where *both* parents contain
-    /// the source path. Each per-parent copy detection emits a record for
-    /// the same target; jj-lib discards duplicate records (CopyRecords
-    /// poisons them), so jj shows the target as a plain add and silently
-    /// drops the source's delete: `dir2/c.txt | 1 +` only.
+    /// the source path. Each per-parent copy detection emits the same
+    /// (source, target) record and jj keeps one, so the move stays paired:
+    /// `{dir => dir2}/c.txt | 0`.
     #[test]
     fn soak4_movedir_source_in_both_merge_parents() {
         replay(

@@ -43,9 +43,9 @@ tokio = { version = "1", features = [
 toml = "1.2.3"
 toml_edit = "0.25"
 ignore = "0.4.35"
-chrono = "0.4"
+jiff = "1.1.1"
 git2 = { version = "0.21", default-features = false }
-jj-lib = { version = "0.43", features = ["git"] }
+jj-lib = { version = "0.48", features = ["git"] }
 futures = "0.3"
 
 [dev-dependencies]

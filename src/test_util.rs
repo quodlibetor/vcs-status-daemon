@@ -89,6 +89,7 @@ impl Drop for RepoConfigCleanup {
 /// Create a jj repo (colocated with git) using jj-lib directly — no CLI subprocess.
 pub fn create_jj_repo() -> TempDir {
     use jj_lib::config::{ConfigLayer, ConfigSource, StackedConfig};
+    use jj_lib::ref_name::WorkspaceName;
     use jj_lib::settings::UserSettings;
     use jj_lib::workspace::Workspace;
 
@@ -98,10 +99,17 @@ pub fn create_jj_repo() -> TempDir {
     layer.set_value("user.name", "Test").unwrap();
     layer.set_value("user.email", "test@test").unwrap();
     config.add_layer(layer);
-    let settings = UserSettings::from_config(config).unwrap();
+    let settings = UserSettings::from_config_and_home_dir(config, None).unwrap();
     // Use pollster for a minimal block_on — avoids requiring an async runtime,
     // which matters for spawn_blocking contexts and sync tests.
-    pollster::block_on(Workspace::init_colocated_git(&settings, dir.path())).unwrap();
+    pollster::block_on(Workspace::init_colocated_git(
+        &settings,
+        dir.path(),
+        WorkspaceName::DEFAULT,
+        // gix's default object hash is SHA-1, the format `jj git init` uses.
+        Default::default(),
+    ))
+    .unwrap();
     dir
 }
 
