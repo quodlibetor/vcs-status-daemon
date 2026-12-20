@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-#MISE description="Run tests against the latest jj CLI, if newer than jj-lib\n\nRuns cargo nextest with VCS_STATUS_DAEMON_TEST_JJ set to the latest jj\nrelease, to catch differences between the locked jj-lib and the jj users\nactually run. Skips when the latest jj is the pinned one, which\n`mise run test` already covers. Extra arguments go to `cargo nextest run`."
-#MISE depends=["build:tests"]
+#MISE description="Run tests against the latest jj CLI, if newer than jj-lib\n\nRuns cargo nextest with VCS_STATUS_DAEMON_TEST_JJ set to the latest jj\nrelease, to catch differences between the locked jj-lib and the jj users\nactually run. Skips when the latest jj is the pinned one, which\n`mise run test` already covers, before building anything. Extra\narguments go to `cargo nextest run`."
 set -euo pipefail
 
 pkgid=$(cargo pkgid jj-lib)
@@ -12,4 +11,7 @@ if [[ "$latest" == "$pinned" ]]; then
 fi
 jj_path=$(mise exec "jj@$latest" -- which jj)
 echo "testing against jj $latest (jj-lib is $pinned): $jj_path"
+# No `depends = ["build:tests"]`: that would build before the skip check
+# above. nextest builds the tests itself; in `gate`, cargo's build lock
+# makes it wait for `build:tests` and reuse its artifacts.
 VCS_STATUS_DAEMON_TEST_JJ="$jj_path" exec cargo nextest run "$@"

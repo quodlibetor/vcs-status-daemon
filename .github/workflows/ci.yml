@@ -59,7 +59,10 @@ jobs:
       - uses: jdx/mise-action@v2
         with:
           install: false
+      # Only for pinned: test:jj-latest decides whether to skip before it
+      # builds, and nextest builds the tests when it does run.
       - name: Build tests
+        if: matrix.jj == 'pinned'
         run: cargo test --no-run
       - if: matrix.jj == 'pinned'
         run: mise run --skip-tools test -- --no-fail-fast
