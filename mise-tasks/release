@@ -33,7 +33,10 @@ esac
 version="$major.$minor.$patch"
 tag="v$version"
 
-if [[ -n "$(jj tag list "exact:$tag")" ]]; then
+# List every tag name rather than asking for this one: `jj tag list <name>`
+# warns on stderr when nothing matches, which is the case we want.
+tags=$(jj tag list -T 'name ++ "\n"')
+if grep -Fqx "$tag" <<<"$tags"; then
   die "tag $tag already exists"
 fi
 
