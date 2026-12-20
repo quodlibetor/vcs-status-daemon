@@ -1,5 +1,7 @@
 # Unreleased
 
+# v0.0.16
+
 - **templates now use Tera 2, which can break custom templates**. Built-in
   templates render exactly as before. If you wrote your own, check it with
   `vcs-status-daemon template format` and see Tera's
