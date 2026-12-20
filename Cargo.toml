@@ -3,6 +3,7 @@ name = "vcs-status-daemon"
 version = "0.0.16"
 edition = "2024"
 repository = "https://github.com/quodlibetor/vcs-status-daemon"
+homepage = "https://github.com/quodlibetor/vcs-status-daemon"
 description = "A tool that caches VCS (jj/git) status so your shell prompt can be fast"
 
 [features]
@@ -71,3 +72,8 @@ tokio = { version = "1", features = [
 inherits = "release"
 lto = "thin"
 # f
+
+[lints.cargo]
+# dist's Homebrew formula takes its homepage from package.homepage, so it
+# must be set even though it repeats the repository URL.
+redundant_homepage = "allow"
