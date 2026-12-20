@@ -1,5 +1,7 @@
 # Unreleased
 
+- Fix release automation.
+
 # v0.0.16
 
 - **templates now use Tera 2, which can break custom templates**. Built-in
